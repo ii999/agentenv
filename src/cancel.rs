@@ -4,6 +4,12 @@
 //! and every clone of the paired [`Cancellation`] observes it. Signal numbers
 //! are positive and use POSIX numbering on every platform, because the remote
 //! sudo protocol forwards them.
+//!
+//! On Unix, [`latch_signals`] also records the first signal from inside its
+//! handler. [`signal_received`] reads that record synchronously, so code that
+//! runs between asynchronous yield points (a delivery gate or a sequence of
+//! blocking platform calls) can stop before the forwarded cancellation has
+//! been scheduled.
 
 use tokio::sync::watch;
 
@@ -53,5 +59,43 @@ impl Cancellation {
                 std::future::pending::<()>().await;
             }
         }
+    }
+}
+
+#[cfg(unix)]
+static SIGNAL_RECEIVED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Records the first SIGINT, SIGTERM, or SIGHUP the process receives,
+/// replacing their default termination action. A command latches these
+/// signals as soon as it knows it will own a cancellable operation, so a
+/// signal during startup cancels that operation instead of killing the
+/// process. Later handlers, such as tokio's, run alongside the latch.
+#[cfg(unix)]
+pub fn latch_signals() -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the action only performs an atomic compare-exchange, which
+        // is async-signal-safe.
+        unsafe {
+            signal_hook_registry::register(signal, move || {
+                let _ =
+                    SIGNAL_RECEIVED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The first latched signal, observed synchronously from the moment its
+/// handler ran. Always `None` when [`latch_signals`] was not called.
+pub fn signal_received() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let signal = SIGNAL_RECEIVED.load(std::sync::atomic::Ordering::SeqCst);
+        (signal > 0).then_some(signal)
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }

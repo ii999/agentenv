@@ -68,6 +68,9 @@ assert_cmd = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Records a cancellation signal from inside the handler, alongside tokio's
+# own registration on the same registry (agentenv::cancel::latch_signals).
+signal-hook-registry = "1.4"
 flate2 = "1"
 tar = "0.4"
 
@@ -80,7 +83,9 @@ sha1 = "0.10"
 # The credential dialog places a system glass backdrop behind its window. These
 # are the AppKit binding versions eframe already links on macOS.
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSGlassEffectView", "NSGraphics", "NSResponder", "NSView", "NSVisualEffectView"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2-core-foundation", "NSGlassEffectView", "NSGraphics", "NSResponder", "NSRunningApplication", "NSView", "NSVisualEffectView"] }
+# Desktop credential filling resolves a bundle identifier to running processes.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Desktop libraries load only when a dialog opens; headless CLI executables

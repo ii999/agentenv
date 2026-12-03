@@ -24,6 +24,10 @@ enum Behavior {
     DeliverHang,
     DeliverFail,
     DeliverFailUncertain,
+    /// Blocks the delivering thread for a second without yielding, after
+    /// creating `<sink>.blocking`, then delivers like `Filled`. Models a
+    /// backend's synchronous platform call before the gate.
+    DeliverBlocking,
     ReleaseFail,
 }
 
@@ -45,6 +49,7 @@ impl TestBackend {
             "deliver-hang" => Behavior::DeliverHang,
             "deliver-fail" => Behavior::DeliverFail,
             "deliver-fail-uncertain" => Behavior::DeliverFailUncertain,
+            "deliver-blocking" => Behavior::DeliverBlocking,
             "release-fail" => Behavior::ReleaseFail,
             other => match other.strip_prefix("prepare-fail:") {
                 Some("target-absent") => Behavior::PrepareFail(Reason::TargetAbsent),
@@ -101,6 +106,14 @@ impl Backend for TestBackend {
                 ))
             }
             _ => {
+                if self.behavior == Behavior::DeliverBlocking {
+                    if let Some(sink) = &self.sink {
+                        let mut marker = sink.clone().into_os_string();
+                        marker.push(".blocking");
+                        let _ = std::fs::write(marker, b"");
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 let value = delivery.begin_mutation()?;
                 if let Some(sink) = &self.sink {
                     std::fs::write(sink, value.as_str().as_bytes()).map_err(|_| {

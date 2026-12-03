@@ -7,8 +7,9 @@ description: >-
   contexts, or CI settings; when a command requires an API key or other
   secret; when the user asks to save configuration or register a credential;
   when a configured local or SSH sudo target must run a privileged command;
-  when a login form or API-key field in a browser you are automating needs
-  a stored credential; or when project instructions mention agentenv.
+  when a login form or API-key field in a browser or a native macOS
+  application you are automating (including through computer use) needs a
+  stored credential; or when project instructions mention agentenv.
   Credentials are delivered through bounded consumer-specific channels and
   are never printed.
 ---
@@ -58,9 +59,9 @@ reading the config file directly.
   create it with `agentenv set` (or `agentenv init`), and continue the task.
 - Read the config through the CLI, not by opening the TOML file, so
   profile selection, credential indirection, and validation apply.
-- After `credential fill` writes a value into a browser field, do not read
-  that field back, evaluate its value, or take a screenshot that shows it.
-  The fill result is the only thing you may report.
+- After `credential fill` writes a value into a browser field or desktop
+  application, do not read that field back, evaluate its value, or take a
+  screenshot that shows it. The fill result is the only thing you may report.
 
 ## Reading configuration
 
@@ -339,6 +340,59 @@ nothing changed: `backend-unavailable`, `permission`, `connect-failed`,
 value: `timeout`, `cancelled`, or `delivery-failed` after the value was sent,
 and `cleanup-unconfirmed` after a delivered value.
 
+## Filling a credential into a macOS application
+
+Use `--backend desktop` when a native macOS application you are driving
+with computer use needs a stored credential in one text field. agentenv
+finds the field itself through the Accessibility API; the application can
+stay in the background.
+
+```bash
+agentenv credential fill --capabilities --json
+agentenv credential fill <name> --backend desktop --expect-bundle-id <bundle id> \
+    --element-role <text-field|secure-text-field|text-area> \
+    --element-label '<label>' --json
+```
+
+Steps:
+
+1. If `--capabilities` reports `desktop` as unavailable, read its detail.
+   When it names a sandbox, your shell runs in a command sandbox (as Codex's
+   does by default): run every agentenv desktop command with your host's
+   escalated permission, and check `--capabilities` again that way. Otherwise
+   tell the user that agentenv needs Accessibility permission, run
+   `agentenv credential fill --setup`, and ask them to enable `agentenv`
+   under System Settings > Privacy & Security > Accessibility. Continue once
+   `--setup` exits 0. Never change System Settings yourself.
+2. Take a screenshot or accessibility snapshot of the window with your
+   computer-use tool and read the target field's role and label from it (for
+   example `AXTextField/AXSecureTextField "Password"` gives
+   `--element-role secure-text-field --element-label Password`). Use the
+   application's bundle identifier; pass `--expect-pid` only when several
+   instances run, and `--window-title` when several windows hold matching
+   fields.
+3. Do not click or type into the field first. Background computer use may not
+   move the application's keyboard focus, and Claude's computer use refuses
+   password fields; agentenv addresses the element directly.
+4. Run the command. Success prints
+   `{"version":1,"backend":"desktop","effect":"field-filled"}`; the previous
+   content was replaced. Then continue with your computer-use tool to submit,
+   without first taking a screenshot of a plaintext field that now shows the
+   value.
+5. Use `--input keys` only when the application ignores the filled value
+   (for example it does not enable its submit button). It reports
+   `input-sent`, and fields that hide their length, such as macOS secure
+   fields, refuse it with `target-unfillable`.
+
+`target-absent` and `target-ambiguous` mean the label, role, window title, or
+bundle identifier did not select exactly one text input: re-read them from a
+fresh snapshot. `permission` means the Accessibility grant is missing or was
+revoked, or, when the message names a sandbox, that your shell runs in a
+command sandbox (as Codex does by default). In that case rerun the same
+command with your host's escalated permission (in Codex, request escalation
+for the command); do not try to leave the sandbox any other way. The value limits, exit codes, and failure reasons are those listed
+for browser filling.
+
 ## Privileged execution
 
 When the request uses a configured `sudo-target`, read
@@ -360,7 +414,7 @@ authentication credential.
 | 5 | Project trust-state failure | Run `agentenv project status`; use `allow` or `revoke` as indicated |
 | 6 | Project requirements unsatisfied or uncheckable (`project status` only) | Read the status report and repair the reported requirement or profile selection |
 | 7 | `update` failed, or replaced the binary but left an agent skill unrefreshed | Relay the diagnostic; rerun `agentenv update --force` once the cause is fixed |
-| 8 | `credential fill` failed before anything was changed (`credential-fill: <reason>:`) | Fix what the reason names: the endpoint, page URL, frame chain, selector, an open DevTools window, or the credential's value; a `cancelled` or `timeout` reason may simply be retried |
+| 8 | `credential fill` failed before anything was changed (`credential-fill: <reason>:`) | Fix what the reason names: the endpoint, page URL, frame chain, selector, an open DevTools window, the desktop application, element label, role, or window title, the Accessibility permission, or the credential's value; a `cancelled` or `timeout` reason may simply be retried |
 | 9 | Owned sudo execution, protocol, or helper failure | Relay the diagnostic; repair the named prerequisite before retrying |
 | 10 | Sudo completion could not be confirmed, locally or over SSH | Do not retry; report that the command may have run |
 | 11 | `credential fill` failed after the field may have changed | Do not retry automatically; tell the user the field may hold a partial or complete value and let them inspect it |

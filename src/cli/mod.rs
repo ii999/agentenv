@@ -16,6 +16,9 @@ mod update;
 mod validate;
 mod write;
 
+#[cfg(unix)]
+pub use signals::latch_startup_signals;
+
 use clap::{Args, Subcommand};
 
 use agentenv::config::{is_valid_env_name, Config};

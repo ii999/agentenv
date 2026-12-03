@@ -31,6 +31,8 @@ struct Cli {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    agentenv::macos::responsibility::take_reexec_guard();
     if let Some(status) = agentenv::credential::resolver::internal_entry() {
         process::exit(status);
     }
@@ -38,6 +40,11 @@ fn main() {
     let Some(command) = cli.command else {
         print_help_and_exit();
     };
+    #[cfg(unix)]
+    if let Err(error) = cli::latch_startup_signals(&command) {
+        let _ = write_error(&error);
+        process::exit(error.exit_code());
+    }
     if let Command::Run(args) = &command {
         if let Err(error) = cli::validate_run_environment_flags(args) {
             let _ = write_error(&error);

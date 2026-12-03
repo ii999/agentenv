@@ -43,16 +43,49 @@ impl Delivery {
         self.deadline.remaining()
     }
 
-    /// Marks the start of mutation and returns the value to send. Fails with
-    /// [`Reason::Timeout`] and no mutation when the deadline has already
-    /// passed; after `Ok`, every later failure is reported as uncertain.
+    /// Fails when a latched signal asked the process to stop
+    /// ([`Reason::Cancelled`]) or the deadline has passed
+    /// ([`Reason::Timeout`]). The failure is uncertain once mutation has
+    /// started. Backends whose delivery is a sequence of synchronous steps
+    /// call this between steps, because the coordinator observes
+    /// cancellation and expiry only when the operation yields.
+    pub fn check(&self) -> Result<(), FillError> {
+        let started = self.mutation_started();
+        let error = if crate::cancel::signal_received().is_some() {
+            if started {
+                FillError::uncertain(
+                    Reason::Cancelled,
+                    "the operation was cancelled during delivery",
+                )
+            } else {
+                FillError::new(
+                    Reason::Cancelled,
+                    "the operation was cancelled before delivery; nothing was changed",
+                )
+            }
+        } else if self.deadline.expired() {
+            if started {
+                FillError::uncertain(
+                    Reason::Timeout,
+                    "the deadline expired during delivery; inspect the field before retrying",
+                )
+            } else {
+                FillError::new(
+                    Reason::Timeout,
+                    "the deadline expired before insertion; nothing was changed",
+                )
+            }
+        } else {
+            return Ok(());
+        };
+        Err(error)
+    }
+
+    /// Marks the start of mutation and returns the value to send. Fails
+    /// without mutation when [`Delivery::check`] does; after `Ok`, every
+    /// later failure is reported as uncertain.
     pub fn begin_mutation(&self) -> Result<&Secret, FillError> {
-        if self.deadline.expired() {
-            return Err(FillError::new(
-                Reason::Timeout,
-                "the deadline expired before insertion; nothing was changed",
-            ));
-        }
+        self.check()?;
         let secret = self.secret.get().ok_or_else(|| {
             FillError::new(
                 Reason::DeliveryFailed,

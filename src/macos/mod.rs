@@ -5,6 +5,7 @@ pub mod helper;
 pub mod installation;
 pub(crate) mod native;
 pub(crate) mod protocol;
+pub mod responsibility;
 pub mod signing;
 
 pub use native::{Diagnostic, LockSettings, SessionStatus, UnlockReport};
