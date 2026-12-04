@@ -18,6 +18,8 @@ pub mod cdp;
 mod delivery;
 #[cfg(windows)]
 pub mod desktop;
+#[cfg(target_os = "macos")]
+pub mod macos_desktop;
 #[cfg(all(feature = "test-support", debug_assertions))]
 pub mod test_backend;
 
@@ -216,6 +218,56 @@ pub struct BrowserTarget {
     pub selector: String,
 }
 
+/// How a desktop destination process is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopProcess {
+    /// A process id.
+    Pid(u32),
+    /// The bundle identifier of exactly one running application (macOS).
+    BundleId(String),
+}
+
+/// The accessibility role a desktop target element must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopRole {
+    /// A single-line text field that is not a secure field.
+    TextField,
+    /// A secure (password) text field.
+    SecureTextField,
+    /// A multi-line text area.
+    TextArea,
+}
+
+/// How a desktop backend delivers the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopInput {
+    /// Replace the element's value through its accessibility value setter.
+    Value,
+    /// Focus the element, select its content, and post Unicode key events to
+    /// the process.
+    Keys,
+}
+
+/// A desktop filling destination as named on the command line. With no
+/// element criteria the target is the process's focused element; with any of
+/// `window_title`, `role`, or `label` it is the single text input matching
+/// all of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopTarget {
+    pub process: DesktopProcess,
+    pub window_title: Option<String>,
+    pub role: Option<DesktopRole>,
+    pub label: Option<String>,
+    pub input: DesktopInput,
+}
+
+impl DesktopTarget {
+    /// Whether the target is found by element criteria rather than focus.
+    pub fn searches(&self) -> bool {
+        self.window_title.is_some() || self.role.is_some() || self.label.is_some()
+    }
+}
+
 /// A filling destination. Implementations own transport and targeting.
 ///
 /// `prepare` runs before any credential exists and must fail on every
@@ -401,6 +453,9 @@ async fn operate<B: Backend>(
             Reason::DeliveryFailed,
             "the backend reported success without sending the value",
         )),
+        // A signal or expiry recorded while the last step completed wins
+        // over its success, whichever future the scheduler polled first.
+        Ok(Ok(effect)) => delivery.check().map(|()| effect),
         Ok(result) => result,
     }?;
     Ok(Outcome {

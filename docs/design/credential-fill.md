@@ -15,7 +15,8 @@ implementation scope:
 | --- | --- | --- |
 | `cdp` | macOS, Linux, Windows | Implemented (`src/fill/cdp/`). Reads `/json/version` from a loopback `http://` remote debugging endpoint, connects in-process to the browser WebSocket it names, and requires CDP protocol version 1.3; replaces the target field (`effect: "field-filled"`). See [ADR 0001](adr/0001-native-rust-cdp-client.md). |
 | `desktop` (Windows) | Windows | Implemented (`src/fill/desktop.rs`, `#[cfg(windows)]`). Verifies the foreground PID and focused writable UI Automation `Edit` control, then sends zeroized Unicode key batches through Win32 `SendInput` (`effect: "input-sent"`). See [Windows port](windows-port.md). |
-| `desktop` (macOS, Linux) and native control setters | macOS, Linux X11/Wayland | Designed, not implemented. On non-Windows builds, `credential fill --backend desktop` validates arguments and fails before credential lookup with exit code 8 (`credential-fill: backend-unavailable: the desktop backend is not available in this build`). |
+| `desktop` (macOS) | macOS | Implemented (`src/fill/macos_desktop.rs`). Names the target process by `--expect-pid` or `--expect-bundle-id`, finds the element by focus or by `--window-title`, `--element-role`, and `--element-label` through the Accessibility API, and delivers through the `AXValue` setter (`--input value`, `effect: "field-filled"`) or per-process Unicode key events (`--input keys`, `effect: "input-sent"`). The CLI re-executes itself as its own responsible process so the Accessibility permission belongs to the signed `agentenv` executable (`src/macos/responsibility.rs`). |
+| `desktop` (Linux) | Linux X11/Wayland | Designed, not implemented. On Linux builds, `credential fill --backend desktop` validates arguments and fails before credential lookup with exit code 8 (`credential-fill: backend-unavailable: the desktop backend is not available in this build`). |
 | `playwright` | macOS, Linux, Windows | Designed, not implemented. `credential fill --backend playwright` validates arguments (including `--browser <chromium|firefox|webkit>`) and fails before credential lookup with exit code 8 (`credential-fill: backend-unavailable: the playwright backend is not available in this build; run 'agentenv credential fill --capabilities' to see what is`). |
 
 The CDP and Playwright transports serve different browser hosts and do not
@@ -167,9 +168,11 @@ on a dedicated metadata-only MTA worker thread to verify that the focused
 element is an enabled, writable `UIA_EditControlTypeId` (`IUIAutomationValuePattern`),
 revalidates element identity (`CompareElements`) after credential resolution,
 and delivers UTF-16 keystrokes in a single synchronous Win32 `SendInput`
-(`KEYEVENTF_UNICODE`) batch whose buffer is zeroized on drop. Desktop support on
-macOS and Linux and direct native control-value setters remain unimplemented
-design scope.
+(`KEYEVENTF_UNICODE`) batch whose buffer is zeroized on drop. On macOS
+(`src/fill/macos_desktop.rs`), the adapter uses the Accessibility API and
+CoreGraphics events in-process; see [Desktop adapters](#desktop-adapters).
+Linux desktop input and Windows native control-value setters remain
+unimplemented design scope.
 
 ## CLI and result contract
 
@@ -190,7 +193,12 @@ agentenv credential fill portal_password --backend playwright \
 agentenv credential fill portal_password --backend desktop \
   --expect-pid 12345 --json
 
+agentenv credential fill portal_password --backend desktop \
+  --expect-bundle-id com.example.Portal --element-role secure-text-field \
+  --element-label Password --json
+
 agentenv credential fill --capabilities --json
+agentenv credential fill --setup
 ```
 
 - A fill invocation requires `<NAME>` and `--backend <cdp|playwright|desktop>`
@@ -206,7 +214,11 @@ agentenv credential fill --capabilities --json
   Windows, `backends.desktop.available` is `null` in JSON (`compiled,
   target/permission-dependent` in text) because UI Automation focus and
   UIPI integrity permissions depend on the target window at execution time. On
-  non-Windows builds, `desktop` reports `compiled: false, available: false`.
+  macOS, `desktop` reports `compiled: true` and `available` equal to
+  agentenv's own Accessibility grant, checked as its own responsible process;
+  the detail says whether key events (`--input keys`) are also permitted, or
+  that a sandbox withholds both. On Linux, `desktop` reports
+  `compiled: false, available: false`.
   `playwright` reports `compiled: false, available: false` on all platforms.
 - `--endpoint <URL>`, `--page-url <URL>`, `--page-match <exact|origin-path>`,
   `--context-index <N>`, repeatable `--frame-selector <CSS>`, and
@@ -233,12 +245,31 @@ agentenv credential fill --capabilities --json
   or `<frame>` elements from the main document; omitting it targets the main
   frame. `--selector <CSS>` must match a single visible, enabled, editable
   element in the resolved frame.
-- `--expect-pid <PID>` (`1..=2147483647`) is required for `--backend desktop`
-  and rejected for `cdp` and `playwright`. The caller must focus an empty text
-  field in that process before invoking `credential fill`. The desktop adapter
+- With `--window-title`, every window whose title equals the value is
+  searched; the field criteria must still select exactly one text input
+  across those windows.
+- `--expect-pid <PID>` (`1..=2147483647`) names the desktop target process and
+  is rejected for `cdp` and `playwright`. On Windows it is required: the
+  caller must focus an empty text field in that process, and the adapter
   verifies both the foreground PID and that the focused accessibility element
   is a writable text-input control before typing; it never clicks, switches
   windows, clears existing text, or presses Enter.
+- On macOS, `--backend desktop` requires exactly one of `--expect-pid` and
+  `--expect-bundle-id <ID>`; a bundle identifier must name exactly one running
+  application (`target-absent` or `target-ambiguous` otherwise). Optional
+  `--window-title <TITLE>`, `--element-role <text-field|secure-text-field|text-area>`,
+  and `--element-label <TEXT>` select the single text input matching all of
+  them; without any of the three the target is the process's focused element.
+  `--input <value|keys>` (default `value`) selects the delivery method. These
+  five options are usage errors with browser backends and on other platforms.
+- `--setup` (macOS only) runs as agentenv's own responsible process and asks
+  macOS to list agentenv for Accessibility and event posting. While
+  Accessibility is not granted it exits 8 with `credential-fill: permission:`
+  on stderr and empty stdout, naming a sandbox when one withholds the
+  permission. Once granted it exits 0 and reports both permissions, with
+  `--json` as `{"version":1,"desktop":{"accessibility":true,"post_events":<bool>}}`.
+  It takes no credential or destination; on other platforms it is a usage
+  error.
 - `--timeout-ms <MS>` sets a single monotonic deadline covering preflight,
   transport connection, target inspection, confidential credential resolution,
   revalidation, and delivery. The default is `30000` (30 seconds) and the valid
@@ -279,8 +310,8 @@ Without `--json`, stdout prints:
 Credential '<name>' delivered through the <backend> backend (<effect>).
 ```
 
-`cdp` reports `effect: "field-filled"`; `desktop` focused keystroke delivery
-reports `effect: "input-sent"`. Neither effect claims readback verification,
+`cdp` and macOS `desktop --input value` report `effect: "field-filled"`;
+Windows `desktop` and macOS `desktop --input keys` report `effect: "input-sent"`. Neither effect claims readback verification,
 form submission, or login success.
 
 Existing CLI exit codes `1` (usage), `2` (configuration, including rejecting a
@@ -301,8 +332,8 @@ are:
 
 | Reason code | Condition |
 | --- | --- |
-| `backend-unavailable` | Backend is not compiled or not implemented in this build (`playwright`, or `desktop` on non-Windows) |
-| `permission` | The desktop target could not be inspected: no foreground window, or a UI Automation or thread-focus query failed |
+| `backend-unavailable` | Backend is not compiled or not implemented in this build (`playwright`, or `desktop` on Linux), or agentenv could not re-execute itself as its own responsible process on macOS |
+| `permission` | The desktop target could not be inspected: no foreground window, or a UI Automation or thread-focus query failed (Windows); agentenv lacks Accessibility permission, or event-posting permission for `--input keys` (macOS) |
 | `connect-failed` | Endpoint that is not a loopback `http://` URL with a port, `/json/version` discovery failure or unusable WebSocket URL, WebSocket handshake failure, or a dropped or failing browser connection |
 | `version-unsupported` | `Browser.getVersion` reports a `protocolVersion` other than `1.3` |
 | `recording-conflict` | `Target.getDevToolsTarget` reports a DevTools window for the target page, or, on a browser without that method, any `devtools://` target is open anywhere in the browser |
@@ -317,7 +348,7 @@ are:
 | `target-hidden` | A target element styled `display: contents` has no visible element child and no text child with a non-empty rendered range; any other target element fails `checkVisibility`, has a computed `visibility` other than `visible`, or has an empty bounding box; or the desktop control is offscreen |
 | `target-disabled` | Target element or desktop control is disabled |
 | `target-readonly` | Target element or desktop `ValuePattern` is read-only |
-| `target-unfillable` | Target element is not a fillable `<input>`, `<textarea>`, or `contenteditable` element; or the desktop window has no focused control, a modifier key is held, or focus is not a `UIA_EditControlTypeId` control supporting `IUIAutomationValuePattern` |
+| `target-unfillable` | Target element is not a fillable `<input>`, `<textarea>`, or `contenteditable` element; or the desktop window has no focused control, a modifier key is held, or focus is not a `UIA_EditControlTypeId` control supporting `IUIAutomationValuePattern` (Windows); or the macOS element is not a text field, secure text field, combo box, or text area, belongs to another process, or (with `--input keys`) does not report its length so its content cannot be selected, or a modifier key is held |
 | `target-changed` | The foreground PID differs from `--expect-pid`, or between preparation and delivery the desktop window, focused control, or UI Automation element changed; in a browser, the prepared element was disconnected, a different page now matches, the frame chain's sessions or frame IDs changed, the reselected element is a different node, or the element could not take focus. A page, frame, or element that is now absent or ambiguous reports its own reason instead |
 | `value-unsupported` | Resolved secret exceeds 8,192 bytes, contains control/separator/bidi characters, or contains unpaired surrogates |
 | `timeout` | Operation deadline expired (`8` before `begin_mutation`, `11` after) |
@@ -420,9 +451,9 @@ contract as CDP.
 | Adapter | Status | Target verification and delivery mechanism |
 | --- | --- | --- |
 | Windows focused input (`src/fill/desktop.rs`) | Implemented (`#[cfg(windows)]`) | Verifies foreground window PID (`GetForegroundWindow`, `GetWindowThreadProcessId`), active thread focus (`GetGUIThreadInfo`), and no pressed modifier keys (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`, `VK_LWIN`, `VK_RWIN`). Queries UI Automation (`CUIAutomation` on a dedicated metadata-only MTA worker thread `agentenv-uia-metadata`) to confirm the focused element is an enabled `UIA_EditControlTypeId` (`30004`) with a writable `IUIAutomationValuePattern` (`CurrentIsReadOnly == FALSE`) without calling `CurrentValue`. After confidential secret resolution, re-verifies foreground window, focused thread/HWND, modifier state, and UIA runtime element identity (`CompareElements`), crosses `Delivery::begin_mutation`, and sends a single synchronous `SendInput` batch of `KEYEVENTF_UNICODE` key-down/key-up pairs stored in a volatile-zeroized `InputBatch`. |
-| macOS focused input | Designed, not implemented | Expected foreground PID and focused text/secure-text field verified through macOS Accessibility (`AXUIElement`), followed by Unicode text insertion; returns `backend-unavailable` on macOS builds. |
+| macOS Accessibility (`src/fill/macos_desktop.rs`) | Implemented (`#[cfg(target_os = "macos")]`) | Resolves the process (pid, or the single `NSRunningApplication` with the bundle identifier) and the element: the application's `AXFocusedUIElement`, or a depth-first search of its windows (optionally only the windows whose `AXTitle` equals `--window-title`, every one of them) for the single text input across those windows whose role class matches `--element-role` and whose `AXTitle`, `AXDescription`, `AXPlaceholderValue`, `AXIdentifier`, or static-text `AXTitleUIElement` equals `--element-label`. Validates element pid, role, `AXEnabled`, `AXValue` settability, and a non-empty `AXSize` without reading the value. An accessibility request that fails, as opposed to an attribute the element does not have, fails the operation: `target-ambiguous` during the search (uniqueness was not established) and `target-unfillable` during validation. Inspection runs on a blocking thread that checks the deadline and a release flag before each element and bounds every request by the remaining time (at most 5 s). After resolution, repeats the search and requires the same pid and a `CFEqual` element. `--input value` crosses `Delivery::begin_mutation` and calls `AXUIElementSetAttributeValue(AXValue)` once on the owning operation, then reports exit 11 instead of success if a cancellation signal arrived or the deadline passed during the call. `--input keys` checks for a cancellation signal and the deadline before each accessibility request and bounds each by the remaining time; it sets `AXFocused` on the owning operation, confirms the application's focused element is the target, selects existing content through `AXNumberOfCharacters` and `AXSelectedTextRange`, refuses held modifiers, checks focus again, then crosses the gate and posts zeroized UTF-16 chunks of at most 16 units with `CGEventPostToPid`, 5 ms apart, rechecking cancellation, the deadline, and focus before every later chunk (`cancelled`, `timeout`, or `target-changed`, exit 11), followed by a 200 ms settle. A focus change between the last check and event dispatch is not detected. |
 | Linux X11 / Wayland focused input | Designed, not implemented | Expected foreground PID and toolkit/AT-SPI focus verification (or Wayland `org.freedesktop.portal.RemoteDesktop` + `libei` session); returns `backend-unavailable` on Linux builds. |
-| Native control setters (`--target-file`, `--method control`) | Designed, not implemented | Explicit accessible control targeting via macOS `AXValue`, Windows `IUIAutomationValuePattern::SetValue`, or Linux AT-SPI `EditableText` without keyboard simulation; not part of the current CLI. |
+| Native control setters on Windows and Linux | Designed, not implemented | Explicit accessible control targeting via Windows `IUIAutomationValuePattern::SetValue` or Linux AT-SPI `EditableText` without keyboard simulation; macOS provides this through `--input value`. |
 
 On Windows (`src/fill/desktop.rs`), UI Automation calls can block when the
 target window stopped pumping messages or belongs to a higher-integrity (UIPI)
@@ -438,6 +469,80 @@ the mutation gate (exit code 11).
 Target checks prevent ordinary focus mistakes (such as typing into a browser
 address bar or terminal when a login box lost focus); they are not an atomic OS
 lock against a concurrent focus-stealing application.
+
+### macOS responsibility and permission
+
+macOS grants Accessibility and event posting (TCC) to the process it holds
+responsible for a command, which is normally the application that launched
+it: a terminal, Claude Code (whose versioned helper path changes on update),
+or Codex. To make the grant independent of the launching host, `credential
+fill --backend desktop`, `--capabilities`, and `--setup` validate their
+arguments and then re-execute the same command line with
+`posix_spawn` and `responsibility_spawnattrs_setdisclaim(1)`, unless
+`responsibility_get_pid_responsible_for_pid` already reports the process as
+responsible for itself. The child inherits the standard streams, working
+directory, and environment, and its exit status becomes the parent's. A
+recursion guard in the child's environment (`AGENTENV_RESPONSIBLE_SELF=1`)
+only prevents a second re-execution and is removed at startup, so
+descendants never inherit it. Permission checks and use always require the
+system's answer: when the re-executed child is still not responsible for
+itself, it neither checks nor uses permissions. Filling and `--setup` fail
+with `permission` (exit 8), naming the sandbox when one applies, and
+`--capabilities` reports the desktop backend as unavailable.
+
+`credential fill` latches SIGINT, SIGTERM, and SIGHUP right after argument
+parsing, before project discovery and configuration loading. A signal
+received during startup is recorded instead of taking the default action.
+Every fill mode consults the record before acting or reporting success:
+`--capabilities` and `--setup` exit 8 with `cancelled` instead of printing a
+report or making a further permission request (setup checks before, between,
+and after its Accessibility and event-posting requests), the re-execution wrapper does not start a
+child, and a delivery cancels before the gate (exit 8, `cancelled`). A
+success returned by a backend is also accepted only while no signal is
+recorded and the deadline has not passed; otherwise the result is exit 11. The parent of a
+re-executed command forwards each of these signals to the child, including
+one that arrived before the child's pid was known. The child starts with the
+signals blocked and unblocks them once its own latch exists. The latch is
+also read synchronously during delivery: the gate, the macOS backend's
+accessibility steps, and its key batches check it directly, so a signal
+received while a synchronous accessibility call is in progress takes effect
+before any further value is sent, whether or not the asynchronous
+cancellation has been scheduled yet.
+
+TCC records a non-bundled executable by path and designated requirement. The
+installer signs `agentenv` with the local signing identity and the
+requirement `identifier "io.github.ii999.agentenv" and certificate leaf = H"…"`
+([macOS Keychain access](macos-keychain.md)), so a grant survives updates that
+replace the file at the same path with a newly signed build. An ad-hoc
+signature binds the grant to one build's code-directory hash instead.
+
+A process under a sandbox profile, such as Codex's seatbelt command sandbox,
+receives neither permission whatever the user granted, and its children
+inherit the profile, so disclaiming responsibility cannot help. agentenv
+detects the profile with `sandbox_check` and reports `permission` with a
+message naming the sandbox, and `--capabilities` reports the desktop backend
+as unavailable inside it. The agent runs the command outside the sandbox
+through the host's own escalation approval; agentenv provides no way to leave
+the sandbox itself.
+
+### Computer-use agents on macOS
+
+Computer-use tools that work in the background, such as Claude's `app_*`
+tools, act through Accessibility without activating the application. A click
+in a background application can set the text selection without moving the
+application's `AXFocusedUIElement`, so focused-element mode can address a
+different field than the one the agent clicked; Claude's computer use also
+refuses to click or focus secure text fields. Agents therefore name the
+element (`--element-label`, `--element-role`, `--window-title`) with the role
+and label their computer-use tool reports, and use `--input value`. The value
+setter works on background applications and on AppKit secure text fields.
+`--input keys` serves applications that ignore the value setter; per-process
+key events reach background applications, but AppKit secure text fields do not
+report their length, so keys mode refuses them rather than appending to
+unknown content. A plaintext field shows the value in later screenshots; the
+agent submits or leaves the form without capturing it. Codex runs commands
+in a sandbox, so a Codex agent requests escalated permission for the
+`agentenv credential fill --backend desktop` command.
 
 ## Credential resolution and diagnostic ownership
 
@@ -468,7 +573,10 @@ lock against a concurrent focus-stealing application.
   as ordinary JSON values and a serialized string, and the browser's
   JavaScript heap, the destination application, operating-system input
   queues, and the credential provider hold copies outside `agentenv`'s
-  control.
+  control. On macOS, the `AXValue` setter receives a `CFString` and each key
+  event copies its chunk; CoreFoundation and CoreGraphics release that
+  storage without erasing it. The UTF-16 buffer for key events is allocated
+  once at its final size, so encoding leaves no reallocated copy.
 
 ## Verification and test suites
 
@@ -531,20 +639,41 @@ their own DOM or control state to assert exact delivery.
 2. **Playwright companion packaging:** Finalize the compiled asset layout under
    `adapters/browser/`, supported Node.js version range, and atomic
    install/rollback integration with `src/update/`.
-3. **macOS and Linux X11 desktop focus metadata:** Determine which
-   accessibility roles (`AXTextField`, `AXSecureTextField`, `AXTextArea` on
-   macOS; AT-SPI / X11 toolkit focus reporting on Linux) can be verified
-   reliably before sending keystrokes without reading the control's current
-   value.
-4. **Wayland target identification:** Evaluate `org.freedesktop.portal.RemoteDesktop`
+3. **Linux X11 desktop focus metadata:** Determine which AT-SPI / X11
+   toolkit focus reporting can be verified reliably before sending keystrokes
+   without reading the control's current value.
+4. **macOS web content and Electron:** Measure whether the `AXValue` setter
+   reaches application state in Chromium-based applications, and whether their
+   password inputs report `AXNumberOfCharacters` for `--input keys`.
+5. **Wayland target identification:** Evaluate `org.freedesktop.portal.RemoteDesktop`
    + `libei` alongside AT-SPI on GNOME and KDE to determine whether the
    foreground PID and focused text control can be verified before input; keep
    Wayland desktop input disabled where target identity cannot be established.
+
+- **macOS desktop lab (`tests/macos_desktop_lab/`):**
+  `python3 tests/macos_desktop_lab/run.py` builds agentenv with
+  `test-support`, builds a disposable AppKit fixture with a text field, a
+  secure text field, and a button, signs a lab copy of agentenv with the local
+  identity, and launches the fixture in the background. The first run lists
+  the lab executable for Accessibility and exits 2 until the user enables it.
+  Seven fills cover the value setter on a plain field by label, on a secure
+  field by role and pid, on the focused element, and keys replacing existing
+  plain-field content within a named window; each must deliver the exact
+  synthetic value, report the expected effect, and leave the fixture
+  inactive. Seven refusals (exit 8, fields unchanged, stdout empty) cover a
+  button label, an absent role, bundle identifier, and window title, an
+  ambiguous window, keys on a secure field, and the target field being
+  replaced while a delayed command provider resolves (`target-changed`). Two
+  more cases cover the fixture moving focus after the first typed chunk
+  (exit 11 `target-changed`, the rest of the value withheld) and SIGTERM sent
+  only to the parent 20 ms after start (exit 8 `cancelled`, field unchanged).
+  Every case checks that the synthetic value is absent from CLI output.
 
 ## Native API references
 
 - [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
 - [macOS AX attribute setting](https://developer.apple.com/documentation/applicationservices/1460434-axuielementsetattributevalue)
+- [macOS CGEventPostToPid](https://developer.apple.com/documentation/coregraphics/cgevent/1456156-posttopid)
 - [Windows UI Automation SetValue](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue)
 - [Windows SendInput and integrity restrictions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
 - [Linux AT-SPI EditableText](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/iface.EditableText.html)

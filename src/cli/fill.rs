@@ -7,6 +7,10 @@ use agentenv::config::{Config, CredentialDef};
 use agentenv::error::AppError;
 use agentenv::fill::cdp::CdpBackend;
 use agentenv::fill::{self, Backend, BrowserTarget, FillError, Outcome, PageMatch, Reason};
+#[cfg(target_os = "macos")]
+use agentenv::fill::{DesktopInput, DesktopProcess, DesktopRole, DesktopTarget};
+#[cfg(target_os = "macos")]
+use agentenv::macos::responsibility::{responsibility, Responsibility};
 use clap::{Args, ValueEnum};
 
 use super::credential::credential_for;
@@ -19,6 +23,10 @@ pub struct CredentialFillArgs {
     /// Report compiled backends and runtime availability; resolves nothing.
     #[arg(long)]
     pub capabilities: bool,
+    /// Request the operating-system permission the desktop backend needs
+    /// (macOS Accessibility for agentenv itself); resolves nothing.
+    #[arg(long)]
+    pub setup: bool,
     /// Destination backend.
     #[arg(long, value_enum, value_name = "BACKEND")]
     pub backend: Option<FillBackendKind>,
@@ -44,9 +52,27 @@ pub struct CredentialFillArgs {
     /// Playwright browser family.
     #[arg(long, value_enum, value_name = "FAMILY")]
     pub browser: Option<BrowserFamilyArg>,
-    /// Desktop: the expected foreground process id.
+    /// Desktop: the target process id (Windows: the expected foreground
+    /// process).
     #[arg(long, value_name = "PID")]
     pub expect_pid: Option<u32>,
+    /// Desktop (macOS): bundle identifier of the single running target
+    /// application.
+    #[arg(long, value_name = "ID", conflicts_with = "expect_pid")]
+    pub expect_bundle_id: Option<String>,
+    /// Desktop (macOS): exact title of the window to search.
+    #[arg(long, value_name = "TITLE")]
+    pub window_title: Option<String>,
+    /// Desktop (macOS): role of the target text input.
+    #[arg(long, value_enum, value_name = "ROLE")]
+    pub element_role: Option<ElementRoleArg>,
+    /// Desktop (macOS): exact label of the target text input (its title,
+    /// description, placeholder, identifier, or label text).
+    #[arg(long, value_name = "TEXT")]
+    pub element_label: Option<String>,
+    /// Desktop (macOS): how the value is delivered (default: value).
+    #[arg(long, value_enum, value_name = "METHOD")]
+    pub input: Option<InputArg>,
     /// Whole-operation deadline in milliseconds (default 30000).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=300_000), value_name = "MS")]
     pub timeout_ms: Option<u64>,
@@ -84,6 +110,21 @@ pub enum PageMatchArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ElementRoleArg {
+    TextField,
+    SecureTextField,
+    TextArea,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InputArg {
+    /// Replace the element's accessibility value.
+    Value,
+    /// Focus the element, select its content, and post key events.
+    Keys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BrowserFamilyArg {
     Chromium,
     Firefox,
@@ -95,8 +136,18 @@ pub(super) fn execute(
     args: CredentialFillArgs,
     json: bool,
 ) -> Result<Output, AppError> {
+    startup_cancellation()?;
     if args.capabilities {
-        return capabilities(&args, json);
+        reject_mode_arguments(&args, "--capabilities")?;
+        #[cfg(target_os = "macos")]
+        if responsibility() == Responsibility::Reexec {
+            return run_self_responsible();
+        }
+        return capabilities(json);
+    }
+    if args.setup {
+        reject_mode_arguments(&args, "--setup")?;
+        return setup(json);
     }
     let Some(name) = args.name.as_deref() else {
         return Err(AppError::Usage(
@@ -112,6 +163,17 @@ pub(super) fn execute(
 
     let definition = credential_for(config, name)?;
     fill::check_fillable(definition)?;
+    #[cfg(target_os = "macos")]
+    if kind == FillBackendKind::Desktop {
+        startup_cancellation()?;
+        match responsibility() {
+            Responsibility::Own => {}
+            Responsibility::Reexec => return run_self_responsible(),
+            Responsibility::Refused => {
+                return Err(fill::macos_desktop::responsibility_refused().into())
+            }
+        }
+    }
 
     let executable = std::env::current_exe().map_err(|_| {
         AppError::Fill(
@@ -140,6 +202,24 @@ pub(super) fn execute(
     Ok(Output::success(stdout, String::new()))
 }
 
+/// Fails with `cancelled` (exit 8) when the startup latch recorded a signal.
+/// Every fill mode consults it before an action with effects or a success
+/// report, because only a backend run installs the asynchronous forwarder.
+fn startup_cancellation() -> Result<(), AppError> {
+    match agentenv::cancel::signal_received() {
+        Some(_) => Err(cancelled_before_delivery()),
+        None => Ok(()),
+    }
+}
+
+fn cancelled_before_delivery() -> AppError {
+    FillError::new(
+        Reason::Cancelled,
+        "the operation was cancelled before delivery; nothing was changed",
+    )
+    .into()
+}
+
 /// Constructs the selected backend and runs the operation on it.
 fn run_selected(
     kind: FillBackendKind,
@@ -158,7 +238,12 @@ fn run_selected(
             let mut backend = fill::desktop::DesktopBackend::new(args.expect_pid.expect("validated PID"));
             run_backend(&mut backend, definition, executable, timeout)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        FillBackendKind::Desktop => {
+            let mut backend = fill::macos_desktop::DesktopBackend::new(desktop_target(args));
+            run_backend(&mut backend, definition, executable, timeout)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         FillBackendKind::Desktop => Err(FillError::new(Reason::BackendUnavailable,
             "the desktop backend is not available in this build").into()),
         FillBackendKind::Playwright => Err(FillError::new(
@@ -205,9 +290,55 @@ fn run_backend<B: Backend>(
     let cancelled = async move {
         cancellation.requested().await;
     };
-    runtime.block_on(fill::run(
+    let result = runtime.block_on(fill::run(
         backend, definition, executable, timeout, cancelled,
-    ))
+    ));
+    // The backend's release already bounded cleanup by the grace period and
+    // reported anything unconfirmed; a blocked worker must not hold the
+    // result back.
+    runtime.shutdown_background();
+    result
+}
+
+/// Re-executes this command as its own responsible process so macOS checks
+/// agentenv's Accessibility permission instead of the launching host's. The
+/// child writes the command's output and its exit status becomes ours.
+#[cfg(target_os = "macos")]
+fn run_self_responsible() -> Result<Output, AppError> {
+    startup_cancellation()?;
+    let status = agentenv::macos::responsibility::run_self_responsible().map_err(|_| {
+        AppError::Fill(
+            "backend-unavailable: could not start agentenv as its own responsible process"
+                .to_owned(),
+        )
+    })?;
+    Ok(Output {
+        stdout: String::new(),
+        stderr: String::new(),
+        status,
+    })
+}
+
+/// The desktop target named by validated arguments.
+#[cfg(target_os = "macos")]
+fn desktop_target(args: &CredentialFillArgs) -> DesktopTarget {
+    DesktopTarget {
+        process: match (&args.expect_bundle_id, args.expect_pid) {
+            (Some(identifier), _) => DesktopProcess::BundleId(identifier.clone()),
+            (None, pid) => DesktopProcess::Pid(pid.expect("validated process selector")),
+        },
+        window_title: args.window_title.clone(),
+        role: args.element_role.map(|role| match role {
+            ElementRoleArg::TextField => DesktopRole::TextField,
+            ElementRoleArg::SecureTextField => DesktopRole::SecureTextField,
+            ElementRoleArg::TextArea => DesktopRole::TextArea,
+        }),
+        label: args.element_label.clone(),
+        input: match args.input.unwrap_or(InputArg::Value) {
+            InputArg::Value => DesktopInput::Value,
+            InputArg::Keys => DesktopInput::Keys,
+        },
+    }
 }
 
 /// The browser target named by CDP or Playwright arguments, validated.
@@ -256,7 +387,7 @@ fn validate_backend_arguments(
         FillBackendKind::Cdp => {
             browser_target(args)?;
             forbid(args.browser.is_some(), "--browser")?;
-            forbid(args.expect_pid.is_some(), "--expect-pid")?;
+            forbid_desktop(args, &forbid)?;
         }
         FillBackendKind::Playwright => {
             browser_target(args)?;
@@ -265,16 +396,46 @@ fn validate_backend_arguments(
                     "--backend playwright requires --browser <chromium|firefox|webkit>".to_owned(),
                 ));
             }
-            forbid(args.expect_pid.is_some(), "--expect-pid")?;
+            forbid_desktop(args, &forbid)?;
         }
         FillBackendKind::Desktop => {
-            if args
+            let pid_valid = args
                 .expect_pid
-                .is_none_or(|pid| pid == 0 || pid > i32::MAX as u32)
-            {
-                return Err(AppError::Usage(
-                    "--backend desktop requires --expect-pid with a positive process id".to_owned(),
-                ));
+                .is_some_and(|pid| pid != 0 && pid <= i32::MAX as u32);
+            if cfg!(target_os = "macos") {
+                if !pid_valid && args.expect_bundle_id.as_deref().is_none_or(str::is_empty) {
+                    return Err(AppError::Usage(
+                        "--backend desktop requires --expect-pid with a positive process id or --expect-bundle-id".to_owned(),
+                    ));
+                }
+                for (value, flag) in [
+                    (&args.window_title, "--window-title"),
+                    (&args.element_label, "--element-label"),
+                ] {
+                    if value.as_deref().is_some_and(str::is_empty) {
+                        return Err(AppError::Usage(format!("{flag} must not be empty")));
+                    }
+                }
+            } else {
+                if !pid_valid {
+                    return Err(AppError::Usage(
+                        "--backend desktop requires --expect-pid with a positive process id"
+                            .to_owned(),
+                    ));
+                }
+                for (present, flag) in [
+                    (args.expect_bundle_id.is_some(), "--expect-bundle-id"),
+                    (args.window_title.is_some(), "--window-title"),
+                    (args.element_role.is_some(), "--element-role"),
+                    (args.element_label.is_some(), "--element-label"),
+                    (args.input.is_some(), "--input"),
+                ] {
+                    if present {
+                        return Err(AppError::Usage(format!(
+                            "{flag} applies to --backend desktop on macOS only"
+                        )));
+                    }
+                }
             }
             forbid(args.endpoint.is_some(), "--endpoint")?;
             forbid(args.page_url.is_some(), "--page-url")?;
@@ -290,7 +451,21 @@ fn validate_backend_arguments(
     Ok(())
 }
 
-fn capabilities(args: &CredentialFillArgs, json: bool) -> Result<Output, AppError> {
+/// Rejects the desktop-only flags for a browser backend.
+fn forbid_desktop(
+    args: &CredentialFillArgs,
+    forbid: &impl Fn(bool, &str) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    forbid(args.expect_pid.is_some(), "--expect-pid")?;
+    forbid(args.expect_bundle_id.is_some(), "--expect-bundle-id")?;
+    forbid(args.window_title.is_some(), "--window-title")?;
+    forbid(args.element_role.is_some(), "--element-role")?;
+    forbid(args.element_label.is_some(), "--element-label")?;
+    forbid(args.input.is_some(), "--input")
+}
+
+/// `--capabilities` and `--setup` resolve nothing and take no destination.
+fn reject_mode_arguments(args: &CredentialFillArgs, mode: &str) -> Result<(), AppError> {
     if args.name.is_some()
         || args.backend.is_some()
         || args.endpoint.is_some()
@@ -301,12 +476,123 @@ fn capabilities(args: &CredentialFillArgs, json: bool) -> Result<Output, AppErro
         || args.context_index.is_some()
         || args.browser.is_some()
         || args.expect_pid.is_some()
+        || args.expect_bundle_id.is_some()
+        || args.window_title.is_some()
+        || args.element_role.is_some()
+        || args.element_label.is_some()
+        || args.input.is_some()
         || args.timeout_ms.is_some()
+        || (args.capabilities && args.setup)
     {
-        return Err(AppError::Usage(
-            "--capabilities takes no credential name, destination, or timeout arguments".to_owned(),
+        return Err(AppError::Usage(format!(
+            "{mode} takes no credential name, destination, timeout, or other mode arguments"
+        )));
+    }
+    Ok(())
+}
+
+/// Requests the macOS permissions for agentenv itself and reports them.
+#[cfg(target_os = "macos")]
+fn setup(json: bool) -> Result<Output, AppError> {
+    match responsibility() {
+        Responsibility::Own => {}
+        Responsibility::Reexec => return run_self_responsible(),
+        Responsibility::Refused => return Err(fill::macos_desktop::responsibility_refused().into()),
+    }
+    // A signal recorded before or during the permission requests cancels
+    // setup before any further request or report.
+    let Some(state) = fill::macos_desktop::request_access() else {
+        return Err(cancelled_before_delivery());
+    };
+    if state.sandboxed && !state.accessibility {
+        return Err(AppError::Fill(
+            "permission: agentenv is running inside a sandbox (such as a coding agent's command sandbox), where macOS withholds Accessibility; run 'agentenv credential fill --setup' outside the sandbox".to_owned(),
         ));
     }
+    if !state.accessibility {
+        return Err(AppError::Fill(
+            "permission: agentenv is listed but not yet allowed; enable agentenv under System Settings > Privacy & Security > Accessibility, then run 'agentenv credential fill --setup' again".to_owned(),
+        ));
+    }
+    let stdout = if json {
+        serde_json::to_string(&serde_json::json!({
+            "version": 1,
+            "desktop": {
+                "accessibility": state.accessibility,
+                "post_events": state.post_events,
+            },
+        }))
+        .map_err(|_| {
+            AppError::Fill("delivery-failed: the setup report could not be encoded".to_owned())
+        })? + "\n"
+    } else {
+        format!(
+            "Accessibility: granted to agentenv\nKey events: {}\n",
+            if state.post_events {
+                "granted"
+            } else {
+                "not granted (needed for --input keys); allow agentenv under System Settings > Privacy & Security"
+            }
+        )
+    };
+    Ok(Output::success(stdout, String::new()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn setup(_json: bool) -> Result<Output, AppError> {
+    Err(AppError::Usage(
+        "--setup applies to macOS only; this platform needs no desktop permission setup".to_owned(),
+    ))
+}
+
+fn capabilities(json: bool) -> Result<Output, AppError> {
+    let output = capability_report(json)?;
+    // A signal recorded while the report was assembled cancels it.
+    startup_cancellation()?;
+    Ok(output)
+}
+
+fn capability_report(json: bool) -> Result<Output, AppError> {
+    // Permissions are queried only once macOS confirms agentenv is
+    // responsible for itself; otherwise only the sandbox state is read.
+    #[cfg(target_os = "macos")]
+    let refused = responsibility() == Responsibility::Refused;
+    #[cfg(target_os = "macos")]
+    let access = if refused {
+        fill::macos_desktop::AccessState {
+            accessibility: false,
+            post_events: false,
+            sandboxed: fill::macos_desktop::sandboxed(),
+        }
+    } else {
+        fill::macos_desktop::access_state()
+    };
+    #[cfg(target_os = "macos")]
+    let desktop = (
+        true,
+        access.accessibility,
+        if refused && access.sandboxed {
+            "unavailable inside a sandbox (such as a coding agent's command sandbox); run agentenv outside the sandbox"
+        } else if refused {
+            "unavailable: macOS kept attributing agentenv to the application that launched it; run agentenv from another launcher, such as Terminal"
+        } else if access.accessibility && access.post_events {
+            "macOS Accessibility value setter (--input value) and per-process key events (--input keys); target found by bundle id or pid and element label, role, or focus"
+        } else if access.accessibility {
+            "macOS Accessibility value setter (--input value); key events (--input keys) are not permitted, run 'agentenv credential fill --setup'"
+        } else if access.sandboxed {
+            "unavailable inside a sandbox (such as a coding agent's command sandbox); run agentenv outside the sandbox"
+        } else {
+            "macOS Accessibility permission is missing; run 'agentenv credential fill --setup'"
+        },
+    );
+    #[cfg(windows)]
+    let desktop = (
+        true,
+        true,
+        "Windows UI Automation Edit control and Unicode SendInput; permission and focus are checked per target",
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let desktop = (false, false, "not included in this build");
     let backends = [
         (
             "cdp",
@@ -315,16 +601,7 @@ fn capabilities(args: &CredentialFillArgs, json: bool) -> Result<Output, AppErro
             "attaches to a Chromium-family browser through a loopback remote debugging port",
         ),
         ("playwright", false, false, "not included in this build"),
-        (
-            "desktop",
-            cfg!(windows),
-            cfg!(windows),
-            if cfg!(windows) {
-                "Windows UI Automation Edit control and Unicode SendInput; permission and focus are checked per target"
-            } else {
-                "not included in this build"
-            },
-        ),
+        ("desktop", desktop.0, desktop.1, desktop.2),
     ];
     if json {
         let mut table = serde_json::Map::new();

@@ -162,6 +162,50 @@ fn capabilities_reports_backends_without_a_credential() {
 }
 
 #[test]
+fn desktop_element_flags_follow_the_platform() {
+    let fixture = Fixture::new(CONFIG);
+    let base = [
+        "credential",
+        "fill",
+        "api_token",
+        "--backend",
+        "desktop",
+        "--expect-pid",
+        "1",
+    ];
+    let mut with_label = base.to_vec();
+    with_label.extend(["--element-label", ""]);
+    let run = run_ac(&fixture.config, &[], &with_label);
+    assert_exit(
+        &run,
+        1,
+        "an empty or unsupported element label is a usage error",
+    );
+    if cfg!(target_os = "macos") {
+        assert_mentions(&run, "--element-label must not be empty", "empty label");
+        let run = run_ac(
+            &fixture.config,
+            &[],
+            &[
+                "credential",
+                "fill",
+                "api_token",
+                "--backend",
+                "desktop",
+                "--expect-bundle-id",
+                "",
+            ],
+        );
+        assert_exit(&run, 1, "an empty bundle identifier is a usage error");
+        assert_mentions(&run, "requires --expect-pid", "names the process selectors");
+    } else {
+        assert_mentions(&run, "macOS only", "element flags are macOS-only");
+        let run = run_ac(&fixture.config, &[], &["credential", "fill", "--setup"]);
+        assert_exit(&run, 1, "--setup is macOS-only");
+    }
+}
+
+#[test]
 fn argument_contract_is_enforced_before_configuration_use() {
     let fixture = Fixture::new(CONFIG);
     let cases: &[(&[&str], &str)] = &[
@@ -266,6 +310,36 @@ fn argument_contract_is_enforced_before_configuration_use() {
         (
             &["credential", "fill", "--capabilities", "--timeout-ms", "5"],
             "--capabilities takes no",
+        ),
+        (
+            &["credential", "fill", "--capabilities", "--input", "keys"],
+            "--capabilities takes no",
+        ),
+        (
+            &["credential", "fill", "api_token", "--setup"],
+            "--setup takes no",
+        ),
+        (
+            &["credential", "fill", "--setup", "--capabilities"],
+            "takes no",
+        ),
+        (
+            &[
+                "credential",
+                "fill",
+                "api_token",
+                "--backend",
+                "cdp",
+                "--endpoint",
+                "http://127.0.0.1:9222",
+                "--page-url",
+                "http://x/",
+                "--selector",
+                "#p",
+                "--element-label",
+                "Password",
+            ],
+            "--element-label does not apply",
         ),
         (
             &[
@@ -774,6 +848,109 @@ fn a_signal_cancels_the_operation_and_reaps_the_resolver() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// A signal received while a backend is inside a synchronous call cancels
+/// at the gate, before the coordinator's asynchronous cancellation is polled.
+#[cfg(unix)]
+#[test]
+fn a_signal_during_a_synchronous_backend_call_stops_at_the_gate() {
+    use std::process::{Command, Stdio};
+
+    let fixture = Fixture::new(CONFIG);
+    let marker = std::path::PathBuf::from(format!("{}.blocking", fixture.sink_str()));
+    let child = Command::new(env!("CARGO_BIN_EXE_agentenv"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("AGENTENV_FILE", &fixture.config)
+        .env("AGENTENV_NO_PROJECT", "1")
+        .env("AGENTENV_TEST_KEYCHAIN", fixture.store_str())
+        .env("API_TOKEN", SENTINEL_PLAIN)
+        .env("AGENTENV_FILL_TEST_BEHAVIOR", "deliver-blocking")
+        .env("AGENTENV_FILL_TEST_SINK", fixture.sink_str())
+        .args([
+            "--json",
+            "credential",
+            "fill",
+            "api_token",
+            "--backend",
+            "test",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("fill starts");
+    let started = std::time::Instant::now();
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "delivery never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let output = child.wait_with_output().expect("fill exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(8), "{stderr}");
+    assert!(
+        stderr.starts_with("credential-fill: cancelled:"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+    assert!(fixture.delivered().is_none(), "nothing was delivered");
+}
+
+/// A signal received after the startup latch and before configuration
+/// loading cancels every fill mode with exit 8, including modes that never
+/// start a backend.
+#[cfg(unix)]
+#[test]
+fn a_signal_during_startup_cancels_every_fill_mode() {
+    use std::process::{Command, Stdio};
+
+    let fixture = Fixture::new(CONFIG);
+    let modes: [&[&str]; 2] = [
+        &["credential", "fill", "--capabilities"],
+        &["credential", "fill", "api_token", "--backend", "test"],
+    ];
+    for (index, mode) in modes.into_iter().enumerate() {
+        let marker = fixture.config.with_file_name(format!("startup-{index}"));
+        let child = Command::new(env!("CARGO_BIN_EXE_agentenv"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("AGENTENV_FILE", &fixture.config)
+            .env("AGENTENV_NO_PROJECT", "1")
+            .env("AGENTENV_TEST_KEYCHAIN", fixture.store_str())
+            .env("API_TOKEN", SENTINEL_PLAIN)
+            .env("AGENTENV_FILL_TEST_BEHAVIOR", "filled")
+            .env("AGENTENV_FILL_TEST_SINK", fixture.sink_str())
+            .env("AGENTENV_TEST_STARTUP_PAUSE", &marker)
+            .args(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("fill starts");
+        let started = std::time::Instant::now();
+        while !marker.exists() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "startup never paused"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let output = child.wait_with_output().expect("fill exits");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(8), "{mode:?}: {stderr}");
+        assert!(
+            stderr.starts_with("credential-fill: cancelled:"),
+            "{mode:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{mode:?}");
+    }
+    assert!(fixture.delivered().is_none(), "nothing was delivered");
 }
 
 #[test]

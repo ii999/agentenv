@@ -512,9 +512,10 @@ it. The agent keeps using its own browser automation to navigate and submit;
 agentenv only writes the value into the one field the agent names. This
 release ships the Chrome DevTools Protocol (CDP) backend, which attaches to an
 existing Chromium-family browser through its loopback remote debugging port.
-Windows also includes focused desktop input through UI Automation and native
-Unicode input. The Playwright backend and non-Windows desktop adapters are not
-included; `--capabilities` reports what the installed binary can do.
+The desktop backend fills native applications: on macOS through the
+Accessibility API, and on Windows through UI Automation and native Unicode
+input. The Playwright backend and the Linux desktop adapter are not included;
+`--capabilities` reports what the installed binary can do.
 
 ```bash
 agentenv credential fill --capabilities --json
@@ -616,6 +617,57 @@ focus race exists between the final check and input dispatch; keep the target
 focused while running the operation. Exit 11 means input may have occurred;
 inspect the destination before any manual retry. See
 `docs/design/windows-port.md` for build and validation instructions.
+
+### macOS desktop input
+
+macOS builds fill a text field, secure text field, or text area in a running
+application. Name the application by bundle identifier (or process id) and the
+field by the label and role that accessibility tools, including computer-use
+agents, report for it:
+
+```bash
+agentenv credential fill --setup
+agentenv credential fill portal_password --backend desktop \
+  --expect-bundle-id com.example.Portal \
+  --element-role secure-text-field --element-label Password --json
+```
+
+`--setup` asks macOS to list agentenv under System Settings > Privacy &
+Security > Accessibility. Enable it there once and run `--setup` again; it
+exits 0 when the permission is in place and says whether key events
+(`--input keys`) are also allowed, and exits 8 with a `permission` reason
+until then. The permission belongs to the
+installed `agentenv` executable rather than to the terminal or agent that runs
+it, because agentenv re-executes desktop fills as its own responsible
+process, and it survives `agentenv update` because the installer signs every
+build with the same local identity.
+
+`--element-label` matches the field's title, description, placeholder,
+accessibility identifier, or label text exactly; `--element-role` is one of
+`text-field`, `secure-text-field`, and `text-area`; `--window-title` limits
+the search to the windows with exactly that title. The criteria must select exactly one text input
+(`target-absent` or `target-ambiguous` otherwise). Without any of them,
+agentenv fills the application's focused element. The application does not
+need to be in front and is not activated.
+
+`--input value` (the default) replaces the field's content through its
+accessibility value and reports `field-filled`; it works for AppKit secure
+fields and for applications in the background. `--input keys` is for
+applications that ignore accessibility values: it focuses the field, selects
+its content, and sends the text as key events to that process only, reporting
+`input-sent`. If the application moves focus away from the field while
+typing, agentenv stops and exits 11 with `target-changed`, because part of
+the value may already be in the field. Fields that hide their length, such as AppKit secure fields,
+refuse `--input keys` with `target-unfillable`. Either way agentenv checks
+the process and element again after resolving the credential and refuses a
+changed target, never reads the field, and never submits. A plaintext field
+shows the value in any later screenshot.
+
+macOS withholds Accessibility from sandboxed processes, including commands
+that Codex runs in its default sandbox, regardless of the grant. Inside such a
+sandbox the desktop backend reports `permission` and names the sandbox; run
+the command outside it, for example by approving Codex's escalation request
+for that command.
 
 ## Agent usage protocol
 
@@ -784,6 +836,11 @@ agentenv credential fill --capabilities --json
 agentenv credential fill <name> --backend cdp --endpoint <http://127.0.0.1:port> \
     --page-url <url> [--page-match exact|origin-path] [--context-index <n>] \
     [--frame-selector <css> ...] --selector <css> [--timeout-ms <ms>] --json
+agentenv credential fill <name> --backend desktop \
+    (--expect-bundle-id <id> | --expect-pid <pid>) [--window-title <title>] \
+    [--element-role text-field|secure-text-field|text-area] \
+    [--element-label <text>] [--input value|keys] [--timeout-ms <ms>] --json
+agentenv credential fill --setup
 ```
 
 Maintenance commands are:
