@@ -17,6 +17,14 @@ pub struct RemoteOutcome {
     pub protocol_after_result: bool,
 }
 
+/// Observes the helper's accepted readiness report as soon as the handshake
+/// completes, before any command starts, so the caller can report on the
+/// connected helper while the session continues.
+pub type ReadyObserver<'a> = &'a (dyn Fn(&Ready) + Send + Sync);
+
+/// Runs one remote command, or only the check-mode handshake when `request`
+/// is `None`. `on_ready` sees the helper's readiness report once it has
+/// passed the compatibility check.
 pub async fn execute(
     config: &Config,
     target: &SudoTarget,
@@ -24,6 +32,7 @@ pub async fn execute(
     setup_timeout: Duration,
     auth_timeout: Duration,
     cancellation: Cancellation,
+    on_ready: ReadyObserver<'_>,
 ) -> Result<RemoteOutcome, AppError> {
     native::execute(
         config,
@@ -32,6 +41,7 @@ pub async fn execute(
         setup_timeout,
         auth_timeout,
         cancellation,
+        on_ready,
     )
     .await
 }
@@ -140,6 +150,7 @@ mod native {
         setup_timeout: Duration,
         auth_timeout: Duration,
         mut cancellation: Cancellation,
+        on_ready: ReadyObserver<'_>,
     ) -> Result<RemoteOutcome, AppError> {
         let started = Instant::now();
         if let Some(signal) = cancellation.pending() {
@@ -228,6 +239,7 @@ mod native {
             broker,
             timing,
             &mut cancellation,
+            on_ready,
         )
         .await;
         let result = match result {
@@ -711,6 +723,8 @@ mod native {
             setup_timeout,
             auth_timeout,
             cancellation,
+            // The deployment report carries the accepted readiness report.
+            &|_| {},
         )
         .await
         .map_err(|error| check_failed(&report.status, error))?;
@@ -750,6 +764,7 @@ mod native {
         mut broker: Option<Operation>,
         mut timing: Option<AuthTiming>,
         cancellation: &mut Cancellation,
+        on_ready: ReadyObserver<'_>,
     ) -> Result<RemoteOutcome, AppError> {
         let hello = Frame::metadata(
             Kind::Hello,
@@ -779,10 +794,24 @@ mod native {
                 .flush()
                 .await
                 .map_err(|_| owned(Reason::SshConnectFailed))?;
+            // The frame header carries the protocol version. A helper of
+            // another protocol either answers in its own version or, like
+            // every helper released before revisions, rejects this Hello and
+            // closes the session without answering.
             let frame = protocol::read_frame(&mut reader)
                 .await
-                .map_err(|_| owned(Reason::HelperHandshakeInvalid))?
-                .ok_or_else(|| owned(Reason::HelperHandshakeMissing))?;
+                .map_err(|error| match error {
+                    protocol::ProtocolError::UnsupportedVersion(version) => {
+                        protocol_mismatch(version)
+                    }
+                    _ => owned(Reason::HelperHandshakeInvalid),
+                })?
+                .ok_or_else(|| {
+                    AppError::from(SudoError::new(
+                        Reason::HelperHandshakeMissing,
+                        "the remote helper closed the session without answering; a helper of another protocol or a missing helper does this",
+                    ))
+                })?;
             if frame.kind() != Kind::Ready || frame.request_id() != request_id {
                 return Err(owned(Reason::HelperHandshakeInvalid));
             }
@@ -818,6 +847,7 @@ mod native {
         };
         drop(handshake);
         drop(broker);
+        on_ready(&ready);
         if let Some(signal) = cancellation.pending() {
             return Ok(cancelled(signal));
         }
@@ -890,17 +920,43 @@ mod native {
         }
     }
 
+    /// Features every helper of this protocol must offer.
+    const REQUIRED_FEATURES: [&str; 4] = ["one-shot-auth", "binary-streams", "credits", "cancel"];
+
+    /// Accepts any helper of this protocol whatever release built it; the
+    /// helper's `build` and `revision` only inform the caller (see
+    /// `docs/design/helper-deployment.md`). Nothing the helper reported is
+    /// echoed, because it is untrusted text.
+    fn protocol_mismatch(version: u16) -> AppError {
+        SudoError::new(
+            Reason::HelperIdentityMismatch,
+            format!(
+                "the remote helper speaks sudo helper protocol {version} and this agentenv speaks protocol {}",
+                protocol::VERSION
+            ),
+        )
+        .into()
+    }
+
     fn validate_ready(ready: &Ready, target: &SudoTarget) -> Result<(), AppError> {
-        if ready.build != env!("CARGO_PKG_VERSION")
-            || ready.protocol != protocol::VERSION
-            || !matches!(ready.platform.as_str(), "linux" | "macos")
+        if ready.protocol != protocol::VERSION {
+            return Err(protocol_mismatch(ready.protocol));
+        }
+        if let Some(missing) = REQUIRED_FEATURES
+            .iter()
+            .find(|required| !ready.features.iter().any(|feature| feature == *required))
+        {
+            return Err(SudoError::new(
+                Reason::HelperIdentityMismatch,
+                format!("the remote helper does not offer the required feature {missing}"),
+            )
+            .into());
+        }
+        if !matches!(ready.platform.as_str(), "linux" | "macos")
             || ready.auth_user != target.auth_user
             || !(1..=255).contains(&ready.password_limit)
             || !ready.cwd.starts_with('/')
             || ready.cwd.contains('\0')
-            || ["one-shot-auth", "binary-streams", "credits", "cancel"]
-                .iter()
-                .any(|required| !ready.features.iter().any(|feature| feature == required))
         {
             return Err(owned(Reason::HelperIdentityMismatch));
         }
@@ -1342,6 +1398,7 @@ mod native {
             Ready {
                 build: env!("CARGO_PKG_VERSION").into(),
                 protocol: protocol::VERSION,
+                revision: crate::sudo::HELPER_REVISION,
                 platform: "linux".into(),
                 auth_user: "deploy".into(),
                 uid: 1000,

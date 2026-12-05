@@ -9,12 +9,15 @@ has not run against a real destination.
 ## Problem
 
 `agentenv sudo` over SSH requires `agentenv-sudo-helper` at the configured
-`helper_path` on the destination, and `client::validate_ready` accepts the
-helper only when its `build` equals the client's `CARGO_PKG_VERSION` exactly.
-Every `agentenv update` therefore invalidates every SSH target until an
-operator redeploys the helper by hand. The failure is discovered late, as
-`helper-identity-mismatch` on the next execution, after a successful SSH login
-and possibly after one SSH password delivery.
+`helper_path` on the destination. When deployment was designed,
+`client::validate_ready` accepted the helper only when its `build` equaled the
+client's `CARGO_PKG_VERSION` exactly, so every `agentenv update` invalidated
+every SSH target until an operator redeployed the helper by hand. The failure
+was discovered late, as `helper-identity-mismatch` on the next execution,
+after a successful SSH login and possibly after one SSH password delivery.
+"Helper compatibility" below replaces that rule with a protocol check, so
+updates now invalidate deployed helpers only when the helper protocol
+changes.
 
 Manual deployment is also where mistakes happen: the operator has to pick the
 asset for the destination's architecture and libc, verify its checksum, copy
@@ -39,8 +42,75 @@ destination; and finishes with the same handshake `--check` performs. A second
 run with nothing to do changes nothing and says so.
 
 `agentenv sudo -- <command>` continues never to upload, download, or replace
-the helper. A mismatch during execution still fails before the sudo password
-is resolved and names the remediation command.
+the helper. An incompatible helper still fails before the sudo password is
+resolved and names the remediation command; a compatible helper that is older
+than the one the client ships keeps working and the client names the same
+command as a suggestion.
+
+## Helper compatibility
+
+The helper's `Ready` report carries three version facts. `protocol` is
+`sudo::PROTOCOL_VERSION`, the version of the whole client-helper contract: the
+frame format, every message shape, the required features, and the
+`--identity` line. `revision` is `sudo::HELPER_REVISION`, which counts changes
+to the helper's own behavior within one protocol. `build` is the release
+version that built the helper and is informational only.
+
+The protocol version is also the version in every frame header, so an
+incompatible peer is detected at the first frame. The client decides at the
+handshake, before it sends `Start` or resolves the sudo password:
+
+| Helper behavior | Client behavior |
+| --- | --- |
+| Answers `Hello` in another frame version, reports another `protocol`, or lacks a required feature | Refuses with `helper-identity-mismatch`, names the protocols or the missing feature, and appends the `--deploy-helper` remediation. |
+| Closes the session without answering, which is what every helper released through 0.6.0 does with a `Hello` of another frame version | Refuses with `helper-handshake-missing` and appends the same remediation. The client cannot tell this apart from a missing helper. |
+| Reports this protocol and a lower revision | Continues the session and writes one best-effort stderr line before the command's own output: `sudo-helper: update-available: ...` with the redeployment command. A failing stderr never stops the session. `--check --json` reports the same as `helper_update`. The line confirms a compatible handshake only; the command's own exit status still decides the outcome. |
+| Reports this protocol and the same or a higher revision | Continues silently, whatever `build` says. |
+
+Helpers released before revisions existed (0.3.0 through 0.6.0) omit
+`revision`; the client reads them as revision 1, the compatibility baseline.
+Their wire schemas are identical and no helper-side behavior relevant to a
+client changed between them.
+
+Clients through 0.6.0 predate this model: they reject any helper that is not
+from their own release, and they reject the `revision` field that later
+helpers send. Downgrading a client to 0.6.0 or earlier, or sharing one
+`helper_path` between such a client and a later one, therefore needs a helper
+from that older release. `agentenv update` lists the redeployments when it
+moves down to such a release. A shared `helper_path` serves both clients only
+when it holds the legacy client's own release helper and the later client
+still speaks that helper's protocol.
+
+Developers raise the numbers by these rules:
+
+- Raise `PROTOCOL_VERSION` (defined by `protocol::VERSION`) for any change
+  that an existing client or helper cannot handle, including a new `Hello` or
+  `Start` field and a changed message, frame, or feature meaning. Every
+  message except `Ready` keeps `deny_unknown_fields`, so an unannounced shape
+  change fails the handshake instead of being silently ignored. Restart
+  `HELPER_REVISION` at 1 with each protocol. The release workflow and the
+  release lab read the protocol from the source. The wire fixtures in
+  `tests/windows_lab/ssh.py` and the `test-probe` helper fixture emulate the
+  current protocol and change with it.
+- Raise `HELPER_REVISION` when the helper binary changes in a way users only
+  receive by redeploying it, and both older clients and older helpers still
+  interoperate with it. Optional capabilities are advertised through
+  `features` and used only when present.
+- Change neither for client-only changes, even when they touch shared library
+  code the helper links but does not run.
+
+`Ready` alone accepts unknown fields, so a later helper of the same protocol
+can report more without breaking older clients. Anything a client must act on
+belongs in `features` or a protocol change.
+
+The `--identity` line layout, `agentenv-sudo-helper <protocol> <build>`, is a
+separate installation contract that never changes, because released updaters
+and installers verify downloaded bundles with it. Updaters and installers from
+this change on accept any protocol number in that line and pin only the name
+and the release version, so a later protocol change does not break
+`agentenv update` or the install scripts. Updaters from 0.6.0 and earlier
+still expect protocol 1 and cannot install a release of another protocol;
+those installations update through the install script.
 
 ## Scope and non-goals
 
@@ -247,21 +317,27 @@ definition (exit 3) and a login credential failure (exit 4). Usage errors,
 including flag conflicts, exit `1` as elsewhere in the CLI.
 
 **Execution and check.** `helper-identity-mismatch` and
-`helper-handshake-missing` messages append `to install the helper matching
-this build, run: agentenv --profile=<profile> sudo --with=<entry>
---deploy-helper`. The profile is named so the command reaches the same target
+`helper-handshake-missing` messages append `to install a helper compatible
+with this build, run: agentenv --profile=<profile> sudo --with=<entry>
+--deploy-helper`. The connect-time `update-available` notice names the same
+command. The profile is named so the command reaches the same target
 however the profile was selected; names are quoted for the path grammar and
 the shell, and the `--flag=value` form keeps names that start with `-`
-working. `--check --json`
-stdout is unchanged; `--check` adds a stderr warning when the target's
-`helper_path` is outside the deployment grammar.
+working. `--check --json` stdout adds `helper_update`, which is `null` or
+names the installed revision, the available revision, and the command;
+`--check` adds a stderr warning when the target's `helper_path` is outside the
+deployment grammar.
 
-**Update.** After a successful `agentenv update`, the text report lists one
-deployment command per SSH sudo target in the configuration the executable
-would load, and the JSON report carries them as `helper_redeployments`
-(`profile`, `entry`, `command`). No remote action is taken; a missing or
-invalid configuration yields an empty list and is `agentenv validate`'s
-business.
+**Update.** The JSON report of a successful `agentenv update` carries
+`sudo_helper_protocol`, the protocol of the installed release's helper. Only
+when it differs from the protocol of the build that ran the update, or when
+the update moves down to 0.6.0 or earlier, whose client accepts only its own helper,
+does the text report list one deployment command per SSH sudo target in the
+configuration the executable would load, with the JSON report carrying them as
+`helper_redeployments` (`profile`, `entry`, `command`); otherwise the list is
+empty and revision changes are left to the connect-time notice. No remote
+action is taken; a missing or invalid configuration yields an empty list and
+is `agentenv validate`'s business.
 
 **Modules.** `sudo::ssh::PreparedSsh` keeps its route arguments and exposes
 `command_for(remote_command)` beside the serve `command()`, so one prepared
@@ -282,14 +358,18 @@ grammar is enforced for deployment and reported as a warning by `--check`.
 ## Operator and agent guidance
 
 README "Remote helper deployment" says: run `--deploy-helper` once per SSH
-target after installation and after every `agentenv update`; the manual asset
+target after installation, again when `agentenv update` reports a helper
+protocol change, and when a connection prints the `update-available` notice
+and the user wants the newer helper; the manual asset
 procedure remains documented for hosts that the client cannot reach directly
 or that require a change-managed copy, and `--from` deploys such a copy.
 
 The agent skill states: run `--deploy-helper` only when the user asks to set
 up or upgrade a target; when execution fails with `helper-identity-mismatch`
 or `helper-handshake-missing`, report the remediation command and stop rather
-than running it.
+than running it; when a connection prints the `update-available` notice, the
+session continued with the compatible helper, so judge the outcome by the
+command's own status and relay the suggestion without redeploying.
 
 ## Alternatives considered
 

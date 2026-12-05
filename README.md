@@ -420,10 +420,21 @@ does not replace it with a privileged shell or wrapper.
 ### Remote helper deployment
 
 Remote execution requires the unprivileged `agentenv-sudo-helper` at the
-configured `helper_path` on the destination, built from the same version as
-the client: the handshake refuses any other build. Every `agentenv update`
-therefore needs the remote helpers redeployed. One explicit command does that
-per SSH target:
+configured `helper_path` on the destination. The client accepts any helper
+that speaks the same helper protocol and offers the required features,
+whichever release built it, so an ordinary `agentenv update` leaves deployed
+helpers working. When this release ships a newer helper revision than the
+connected helper reports, the connection continues and prints one stderr line
+before the command's output:
+
+```text
+sudo-helper: update-available: the remote helper is revision 1 (agentenv 0.7.0) and this agentenv ships revision 2 with compatible helper changes; this session continues with the installed helper. To update it, run: agentenv --profile=work sudo --with=prod_admin --deploy-helper
+```
+
+`--check --json` reports the same suggestion as `helper_update`. Only a helper
+that speaks another protocol, or lacks a required feature, is refused with
+`helper-identity-mismatch`, before the sudo password is resolved. One explicit
+command installs, upgrades, or repairs the helper per SSH target:
 
 ```bash
 agentenv sudo --with prod_admin --deploy-helper [--from <file>] [--force] [--json]
@@ -458,15 +469,20 @@ before the first session runs is `ssh-connect-failed`, as for execution; one
 that interrupts a later session is reported as a deployment failure. `--json`
 reports the status,
 destination, source, previous and installed identities, and the check result.
-After a successful `agentenv update`, the report lists the deployment command
-for every SSH sudo target in the configuration (`helper_redeployments` in
-`--json`); it never runs them.
+`up-to-date` means the destination already holds a helper from this exact
+build; any other helper is replaced with this build's. When an
+`agentenv update` installs a release whose helper protocol differs from the
+previous one, or moves down to 0.6.0 or earlier (those accept only a helper
+from their own release), its report lists the deployment command for every
+SSH sudo target in the configuration (`helper_redeployments` in `--json`, next
+to `sudo_helper_protocol`); it never runs them, and it lists nothing
+otherwise.
 
 The helper runs as the SSH login user and needs no root installation, service,
 credential store, Python, or Node.js. Deployment only ever happens through
 `--deploy-helper`: execution, `--check`, and `agentenv update` never upload,
-download, or replace the remote helper, and a mismatch fails before the sudo
-password is resolved while naming the deployment command. Hosts that the
+download, or replace the remote helper, and an incompatible helper fails
+before the sudo password is resolved while naming the deployment command. Hosts that the
 client cannot reach directly, or that require a change-managed copy, take the
 standalone release asset `agentenv-sudo-helper-<tag>-<target>` (x86_64 or
 aarch64 Linux, or macOS; the Linux helper needs glibc 2.28 or newer) through

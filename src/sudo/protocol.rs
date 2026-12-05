@@ -354,17 +354,29 @@ pub struct Hello {
     pub auth_timeout_secs: u64,
 }
 
+/// The helper's readiness report. Unlike the other messages it accepts
+/// unknown fields, so a later helper of the same protocol may report more
+/// without breaking older clients; anything a client must act on belongs in
+/// `features` or a protocol change instead.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Ready {
+    /// The release version that built the helper; informational only.
     pub build: String,
     pub protocol: u16,
+    /// The helper's [`crate::sudo::HELPER_REVISION`]. Helpers released before
+    /// revisions were reported omit it and behave as revision 1.
+    #[serde(default = "legacy_revision")]
+    pub revision: u32,
     pub platform: String,
     pub auth_user: String,
     pub uid: u32,
     pub cwd: String,
     pub password_limit: usize,
     pub features: Vec<String>,
+}
+
+fn legacy_revision() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

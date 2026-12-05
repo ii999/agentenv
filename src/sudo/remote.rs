@@ -71,6 +71,7 @@ where
     let ready = Ready {
         build: env!("CARGO_PKG_VERSION").to_owned(),
         protocol: VERSION,
+        revision: super::HELPER_REVISION,
         platform: std::env::consts::OS.to_owned(),
         auth_user: hello.auth_user.clone(),
         uid: unsafe { libc::getuid() },

@@ -435,17 +435,22 @@ fn verify_binary(binary: &Path, version: &Version) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The identities a verified bundle reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BundleIdentity {
+    /// The protocol the bundle's remote sudo helper speaks.
+    pub sudo_helper_protocol: u16,
+}
+
 /// Confirms that every executable in the archive belongs to the same build.
-pub fn verify_bundle(extracted: &Extracted, version: &Version) -> Result<(), AppError> {
+/// Companion identities are checked by name and release version; their
+/// protocol numbers may differ from this build's, because a release may
+/// change a protocol that this running build cannot know about.
+pub fn verify_bundle(extracted: &Extracted, version: &Version) -> Result<BundleIdentity, AppError> {
     verify_binary(&extracted.binary, version)?;
-    verify_identity(
-        &extracted.sudo_helper,
-        &format!("{}\n", crate::sudo::deploy::identity_for(version)),
-    )?;
-    verify_identity(
-        &extracted.ssh_askpass,
-        &format!("{}\n", crate::sudo::ssh_askpass::identity_for(version)),
-    )?;
+    let sudo_helper_protocol =
+        verify_versioned_identity(&extracted.sudo_helper, "agentenv-sudo-helper", version)?;
+    verify_versioned_identity(&extracted.ssh_askpass, "agentenv-ssh-askpass", version)?;
     #[cfg(target_os = "macos")]
     match &extracted.keychain_helper {
         Some(helper) => {
@@ -469,10 +474,14 @@ pub fn verify_bundle(extracted: &Extracted, version: &Version) -> Result<(), App
             }
         }
     }
-    Ok(())
+    Ok(BundleIdentity {
+        sudo_helper_protocol,
+    })
 }
 
-fn verify_identity(binary: &Path, expected: &str) -> Result<(), AppError> {
+/// Runs a companion's `--identity` and returns its stdout when it exits
+/// successfully without stderr.
+fn identity_output(binary: &Path) -> Result<Option<Vec<u8>>, AppError> {
     let output = Command::new(binary)
         .arg("--identity")
         .output()
@@ -482,14 +491,47 @@ fn verify_identity(binary: &Path, expected: &str) -> Result<(), AppError> {
                 binary.display()
             ))
         })?;
-    if !output.status.success() || output.stdout != expected.as_bytes() || !output.stderr.is_empty()
-    {
-        return Err(AppError::Update(format!(
-            "downloaded companion {} has a missing or mismatched identity; install a complete matching release bundle",
-            binary.file_name().unwrap_or_default().to_string_lossy()
-        )));
+    Ok((output.status.success() && output.stderr.is_empty()).then_some(output.stdout))
+}
+
+fn mismatched_identity(binary: &Path) -> AppError {
+    AppError::Update(format!(
+        "downloaded companion {} has a missing or mismatched identity; install a complete matching release bundle",
+        binary.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_identity(binary: &Path, expected: &str) -> Result<(), AppError> {
+    match identity_output(binary)? {
+        Some(stdout) if stdout == expected.as_bytes() => Ok(()),
+        _ => Err(mismatched_identity(binary)),
     }
-    Ok(())
+}
+
+/// Accepts exactly `<name> <protocol> <version>\n` and returns the protocol.
+fn verify_versioned_identity(
+    binary: &Path,
+    name: &str,
+    version: &Version,
+) -> Result<u16, AppError> {
+    identity_output(binary)?
+        .as_deref()
+        .and_then(|stdout| parse_versioned_identity(stdout, name, version))
+        .ok_or_else(|| mismatched_identity(binary))
+}
+
+fn parse_versioned_identity(stdout: &[u8], name: &str, version: &Version) -> Option<u16> {
+    let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
+    let rest = line.strip_prefix(name)?.strip_prefix(' ')?;
+    let (protocol, reported) = rest.split_once(' ')?;
+    if protocol.is_empty()
+        || !protocol.bytes().all(|byte| byte.is_ascii_digit())
+        || reported != version.to_string()
+    {
+        return None;
+    }
+    protocol.parse().ok()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -526,5 +568,26 @@ mod tests {
         let error =
             parse_release("abc  agentenv-v1.0.0-nowhere.tar.gz\n", None).expect_err("missing");
         assert!(error.to_string().contains(TARGET));
+    }
+
+    #[test]
+    fn companion_identity_accepts_any_protocol_of_the_release_version() {
+        let version = Version::new(1, 2, 3);
+        let parse = |line: &str| {
+            parse_versioned_identity(line.as_bytes(), "agentenv-sudo-helper", &version)
+        };
+        assert_eq!(parse("agentenv-sudo-helper 1 1.2.3\n"), Some(1));
+        assert_eq!(parse("agentenv-sudo-helper 2 1.2.3\n"), Some(2));
+        for rejected in [
+            "agentenv-sudo-helper 1 1.2.4\n",
+            "agentenv-sudo-helper 1 1.2.3",
+            "agentenv-sudo-helper 1 1.2.3 extra\n",
+            "agentenv-sudo-helper x 1.2.3\n",
+            "agentenv-sudo-helper  1.2.3\n",
+            "agentenv-sudo-helper 99999 1.2.3\n",
+            "agentenv-ssh-askpass 1 1.2.3\n",
+        ] {
+            assert_eq!(parse(rejected), None, "{rejected:?}");
+        }
     }
 }

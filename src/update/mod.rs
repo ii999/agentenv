@@ -86,6 +86,10 @@ pub struct Report {
     pub binary: PathBuf,
     pub skills: Vec<PathBuf>,
     pub skill_failures: Vec<SkillFailure>,
+    /// The protocol the installed release's remote sudo helper speaks.
+    /// Helpers deployed by this build stop working only when it differs from
+    /// [`crate::sudo::PROTOCOL_VERSION`].
+    pub sudo_helper_protocol: u16,
 }
 
 /// The result of [`apply`]: either nothing needed to change, or the binary
@@ -163,7 +167,7 @@ pub fn apply(
         format!("Verified {} against SHA256SUMS", release.asset.name),
     )?;
     let extracted = release::extract(&archive, &release, workdir.path())?;
-    release::verify_bundle(&extracted, &release.version)?;
+    let identity = release::verify_bundle(&extracted, &release.version)?;
 
     #[cfg(target_os = "macos")]
     if let Some(helper) = &extracted.keychain_helper {
@@ -222,6 +226,7 @@ pub fn apply(
         binary: status.binary,
         skills,
         skill_failures,
+        sudo_helper_protocol: identity.sudo_helper_protocol,
     }))
 }
 

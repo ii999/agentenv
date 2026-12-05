@@ -26,6 +26,9 @@
 //! probe instead prints `agentenv <TEST_PROBE_VERSION>` and exits 0, which
 //! lets the `update` suite package it as a stand-in release binary.
 //!
+//! With `--helper-check-fixture <file> [<version>]` it stands in for a remote
+//! sudo helper answering one session (see `helper_check_fixture`).
+//!
 //! The binary depends on `std` only, so it builds in every profile the crate
 //! builds in.
 
@@ -133,6 +136,10 @@ fn fixture_mode() -> bool {
             io::stdout().flush().unwrap();
             true
         }
+        Some("--helper-check-fixture") => {
+            helper_check_fixture(&args);
+            true
+        }
         Some("--askpass-fixture") => {
             let output = process::Command::new(env::var_os("SSH_ASKPASS").unwrap())
                 .arg(&args[1])
@@ -143,5 +150,48 @@ fn fixture_mode() -> bool {
             process::exit(output.status.code().unwrap_or(1));
         }
         _ => false,
+    }
+}
+
+/// A remote helper answering one session: it reads the client's Hello frame
+/// and replies with a Ready frame whose JSON payload is the content of
+/// `args[1]`, so tests can present helpers of other builds or revisions. The
+/// reply's header uses the Hello's protocol version unless `args[2]` names
+/// another, as a helper of another protocol would. An empty payload file
+/// makes it close the session without answering, as a released helper does
+/// when it rejects a Hello of another protocol. After answering with another
+/// version it records how many bytes the client still sent in
+/// `<args[1]>.after`. The frame layout mirrors `agentenv::sudo::protocol`.
+fn helper_check_fixture(args: &[String]) {
+    use std::io::Read;
+    let ready_file = &args[1];
+    let reply_version: Option<u16> = args.get(2).map(|version| version.parse().unwrap());
+    let payload = fs::read(ready_file).unwrap();
+    let mut stdin = io::stdin().lock();
+    let mut header = [0_u8; 20];
+    stdin.read_exact(&mut header).unwrap();
+    let length = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+    io::copy(&mut (&mut stdin).take(length as u64), &mut io::sink()).unwrap();
+    if payload.is_empty() {
+        return;
+    }
+    let version = reply_version.unwrap_or(u16::from_be_bytes([header[4], header[5]]));
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"AGEP");
+    frame.extend_from_slice(&version.to_be_bytes());
+    frame.extend_from_slice(&2_u16.to_be_bytes());
+    frame.extend_from_slice(&header[8..16]);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&frame).unwrap();
+    stdout.flush().unwrap();
+    if reply_version.is_some() {
+        let mut rest = Vec::new();
+        let _ = stdin.read_to_end(&mut rest);
+        // Published by rename, so a reader never sees a partial record.
+        let staged = format!("{ready_file}.after.{}", process::id());
+        fs::write(&staged, rest.len().to_string()).unwrap();
+        fs::rename(&staged, format!("{ready_file}.after")).unwrap();
     }
 }

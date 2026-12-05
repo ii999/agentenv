@@ -10,6 +10,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -142,12 +143,22 @@ def binary(root: Path, name: str = "agentenv") -> str:
     return str(root / "bin" / (name + (".exe" if sys.platform == "win32" else "")))
 
 
+def source_constant(path: str, name: str) -> str:
+    """A companion protocol version as declared in this checkout's source."""
+    match = re.search(rf"^(?:pub )?const {name}: u16 = (\d+);$", (REPO / path).read_text(), re.M)
+    if match is None:
+        raise RuntimeError(f"{name} is not declared in {path}")
+    return match.group(1)
+
+
 def verify_bundle(root: Path, env: dict[str, str], tag: str) -> None:
     version = tag.removeprefix("v")
+    sudo_protocol = source_constant("src/sudo/protocol.rs", "VERSION")
+    askpass_protocol = source_constant("src/sudo/ssh_askpass.rs", "ASKPASS_PROTOCOL_VERSION")
     for name, flag, expected in [
         ("agentenv", "--version", f"agentenv {version}"),
-        ("agentenv-sudo-helper", "--identity", f"agentenv-sudo-helper 1 {version}"),
-        ("agentenv-ssh-askpass", "--identity", f"agentenv-ssh-askpass 1 {version}"),
+        ("agentenv-sudo-helper", "--identity", f"agentenv-sudo-helper {sudo_protocol} {version}"),
+        ("agentenv-ssh-askpass", "--identity", f"agentenv-ssh-askpass {askpass_protocol} {version}"),
     ]:
         actual = run([binary(root, name), flag], env, root).strip()
         if actual != expected:

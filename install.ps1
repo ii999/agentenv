@@ -116,12 +116,14 @@ try {
     if ($LASTEXITCODE -ne 0 -or $mainIdentity -ne "agentenv $releaseVersion") {
         throw "$asset contains a mismatched agentenv executable."
     }
+    # Companions report "<name> <protocol> <release version>". Releases may
+    # change a protocol, so only the name and the release version are pinned.
     $sudoIdentity = & (Join-Path $extracted 'agentenv-sudo-helper.exe') --identity
-    if ($LASTEXITCODE -ne 0 -or $sudoIdentity -ne "agentenv-sudo-helper 1 $releaseVersion") {
+    if ($LASTEXITCODE -ne 0 -or $sudoIdentity -cnotmatch "^agentenv-sudo-helper \d+ $([regex]::Escape($releaseVersion))$") {
         throw "$asset contains a mismatched sudo helper."
     }
     $sshIdentity = & (Join-Path $extracted 'agentenv-ssh-askpass.exe') --identity
-    if ($LASTEXITCODE -ne 0 -or $sshIdentity -ne "agentenv-ssh-askpass 1 $releaseVersion") {
+    if ($LASTEXITCODE -ne 0 -or $sshIdentity -cnotmatch "^agentenv-ssh-askpass \d+ $([regex]::Escape($releaseVersion))$") {
         throw "$asset contains a mismatched SSH askpass helper."
     }
 

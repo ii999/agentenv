@@ -78,10 +78,11 @@ known-hosts file, a stable host-key alias, an absolute remote helper path, and
 an explicit public-key or password method. Verify host fingerprints through a
 trusted channel; `ssh-keyscan` alone is not identity verification.
 
-The matching unprivileged `agentenv-sudo-helper` must exist at the configured
-remote path and be built from the same version as the client; every
-`agentenv update` invalidates the remote helpers until they are redeployed.
-Deployment is a separate user-authorized operation:
+An unprivileged `agentenv-sudo-helper` that speaks the client's helper protocol
+must exist at the configured remote path. Any release's helper of the same
+protocol works, so an ordinary `agentenv update` keeps deployed helpers usable;
+only a protocol change forces redeployment. Deployment is a separate
+user-authorized operation:
 
 ```bash
 agentenv sudo --with <entry> --deploy-helper [--from <file>] [--force] --json
@@ -95,9 +96,15 @@ nothing changed. When execution or `--check` fails with
 remediation command the error names and stop; never run it as automatic
 remediation, and never install, upload, update, or replace the remote helper
 by any other means. `ssh-connect-failed` is a connection or login problem, not
-a helper problem, and names no remediation. After `agentenv update`, the
-report's `helper_redeployments` list names the targets whose helpers now need
-this command; relay it to the user rather than running it. A mismatch fails
+a helper problem, and names no remediation. A stderr line starting with
+`sudo-helper: update-available:` means the handshake found a compatible helper
+that is older than the one this agentenv ships, and the session continued with
+it. Judge the command or check by its own exit status as usual, and relay the
+suggested command to the user rather than running it (`--check --json` reports
+it as `helper_update`). After `agentenv update`, a non-empty
+`helper_redeployments` list names the targets whose helpers the installed
+release cannot use (a helper protocol change, or a downgrade to 0.6.0 or
+earlier); relay it to the user rather than running it. An incompatible helper fails
 closed without releasing the sudo password. Exit `9` with
 `helper-deploy-<reason>` leaves the previous helper,
 the newly verified one, or nothing at the path, so rerunning is safe once the
