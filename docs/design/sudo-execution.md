@@ -687,12 +687,15 @@ failed preflight answers `Hello` with a `Failure` frame instead of `Ready`,
 which the client reports as `helper-handshake-invalid`. A successful preflight
 answers with `Ready`. A first frame of another kind, a `Ready` whose request
 ID differs from `Hello`'s, or `Ready` metadata that does not decode fails with
-`helper-handshake-invalid`. A decoded `Ready` is accepted only when `build`
-equals the client version, `protocol` is `1`, `platform` is `linux` or
-`macos`, `auth_user` equals the target's `auth_user`, `password_limit` is
+`helper-handshake-invalid`. A decoded `Ready` is accepted only when
+`protocol` equals the client's `sudo::PROTOCOL_VERSION`, `platform` is `linux`
+or `macos`, `auth_user` equals the target's `auth_user`, `password_limit` is
 between 1 and 255, `cwd` is an absolute path without NUL, and `features`
 includes `one-shot-auth`, `binary-streams`, `credits`, and `cancel`; any other
-decoded `Ready` fails with `helper-identity-mismatch`. These checks
+decoded `Ready` fails with `helper-identity-mismatch`. `build` and `revision`
+do not affect acceptance; a `revision` below the client's
+`sudo::HELPER_REVISION` produces the connect-time `update-available` notice
+described in `helper-deployment.md` ("Helper compatibility"). These checks
 complete before the client sends `Start` or resolves any sudo credential. When
 `helper-identity-mismatch` or `helper-handshake-missing` occurs, the
 diagnostic ends with the remediation command

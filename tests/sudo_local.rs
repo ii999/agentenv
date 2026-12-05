@@ -1031,6 +1031,187 @@ use_agent = false
         );
     }
 
+    /// A helper of this protocol is accepted whatever release built it; one
+    /// reporting an older revision is still used and named for
+    /// redeployment, and only a helper of another protocol or one missing a
+    /// required feature is refused, before any command or credential.
+    #[test]
+    fn check_accepts_compatible_helpers_and_refuses_other_protocols() {
+        if !std::path::Path::new("/usr/bin/ssh").is_file() {
+            eprintln!("skipping: /usr/bin/ssh is required for policy evaluation");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("tempdir");
+        let helper_path = directory.path().join("libexec/agentenv-sudo-helper");
+        let config = ssh_config(directory.path(), &helper_path);
+        let bin = fake_ssh(directory.path());
+        let ready_file = directory.path().join("ready.json");
+        fs::create_dir_all(helper_path.parent().unwrap()).unwrap();
+        // The helper answers in the Hello's protocol, or in `reply_version`.
+        let install = |reply_version: Option<u16>| {
+            fs::write(
+                &helper_path,
+                format!(
+                    "#!/bin/sh\nexec '{}' --helper-check-fixture '{}' {}\n",
+                    assert_cmd::cargo::cargo_bin("test-probe").display(),
+                    ready_file.display(),
+                    reply_version
+                        .map(|version| version.to_string())
+                        .unwrap_or_default()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        install(None);
+        let present = |protocol: u16, revision: Option<u32>, features: &[&str]| {
+            let mut ready = serde_json::json!({
+                "build": "0.0.1",
+                "protocol": protocol,
+                "platform": std::env::consts::OS,
+                "auth_user": account_name(),
+                "uid": 1000,
+                "cwd": "/",
+                "password_limit": 255,
+                "features": features,
+                "reported_by_a_later_helper": true,
+            });
+            if let Some(revision) = revision {
+                ready["revision"] = revision.into();
+            }
+            fs::write(&ready_file, ready.to_string()).unwrap();
+        };
+        let all_features = ["one-shot-auth", "binary-streams", "credits", "cancel"];
+        let remediation = "agentenv --profile=work sudo --with=admin --deploy-helper";
+        let check = |json: bool| {
+            let arguments: &[&str] = if json {
+                &["--json", "sudo", "--with", "admin", "--check"]
+            } else {
+                &["sudo", "--with", "admin", "--check"]
+            };
+            let output = run_deploy(&config, &bin, arguments);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            (output.status.code(), stdout, stderr)
+        };
+
+        // A helper from another release that predates revisions is revision 1,
+        // which needs an update only once this build ships a later revision.
+        present(PROTOCOL_VERSION, None, &all_features);
+        let (status, stdout, stderr) = check(true);
+        assert_eq!(status, Some(0), "{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON report");
+        assert_eq!(report["status"], "ready");
+        assert_eq!(report["helper"]["build"], "0.0.1");
+        assert_eq!(report["helper"]["revision"], 1);
+        let legacy_outdated = agentenv::sudo::HELPER_REVISION > 1;
+        assert_eq!(!report["helper_update"].is_null(), legacy_outdated);
+        assert_eq!(
+            stderr.contains("update-available"),
+            legacy_outdated,
+            "{stderr}"
+        );
+
+        // An older revision connects and names the redeployment.
+        let older = agentenv::sudo::HELPER_REVISION - 1;
+        present(PROTOCOL_VERSION, Some(older), &all_features);
+        let (status, stdout, stderr) = check(false);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(stdout.contains("SSH helper is ready"), "{stdout}");
+        assert!(
+            stderr.contains("sudo-helper: update-available:")
+                && stderr.contains(&format!("run: {remediation}")),
+            "{stderr}"
+        );
+        let (status, stdout, _) = check(true);
+        assert_eq!(status, Some(0));
+        let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON report");
+        assert_eq!(
+            report["helper_update"],
+            serde_json::json!({
+                "installed_revision": older,
+                "available_revision": agentenv::sudo::HELPER_REVISION,
+                "command": remediation,
+            })
+        );
+
+        // A newer revision of the same protocol needs nothing.
+        present(
+            PROTOCOL_VERSION,
+            Some(agentenv::sudo::HELPER_REVISION + 1),
+            &all_features,
+        );
+        let (status, _, stderr) = check(false);
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(!stderr.contains("update-available"), "{stderr}");
+
+        // A helper of another protocol answers in its own frame version; the
+        // session ends with the deployment command, and an execution never
+        // sends the command.
+        let next_protocol = PROTOCOL_VERSION + 1;
+        present(next_protocol, Some(1), &all_features);
+        install(Some(next_protocol));
+        let (status, _, stderr) = check(false);
+        assert_eq!(status, Some(9), "{stderr}");
+        let names_protocol = |stderr: &str| {
+            stderr.contains("helper-identity-mismatch")
+                && stderr.contains(&format!("protocol {next_protocol}"))
+                && stderr.contains(&format!("run: {remediation}"))
+        };
+        assert!(names_protocol(&stderr), "{stderr}");
+        // The check's helper records its own session end; wait for that record
+        // before clearing it, so only the execution's record remains.
+        let after = directory.path().join("ready.json.after");
+        let wait_for_record = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !after.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait_for_record();
+        fs::remove_file(&after).expect("the check's helper saw the session end");
+        let output = run_deploy(
+            &config,
+            &bin,
+            &["sudo", "--with", "admin", "--", "/usr/bin/id"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(9), "{stderr}");
+        assert!(names_protocol(&stderr), "{stderr}");
+        wait_for_record();
+        assert_eq!(
+            fs::read_to_string(&after).expect("the helper saw the session end"),
+            "0",
+            "nothing, in particular no Start, follows the Hello"
+        );
+
+        // A released helper rejects a Hello of another protocol and closes the
+        // session without answering; that also names the deployment command.
+        install(None);
+        fs::write(&ready_file, "").unwrap();
+        let (status, _, stderr) = check(false);
+        assert_eq!(status, Some(9), "{stderr}");
+        assert!(
+            stderr.contains("helper-handshake-missing")
+                && stderr.contains(&format!("run: {remediation}")),
+            "{stderr}"
+        );
+
+        // A missing required feature is refused like another protocol.
+        present(PROTOCOL_VERSION, Some(1), &all_features[..3]);
+        let (status, _, stderr) = check(false);
+        assert_eq!(status, Some(9), "{stderr}");
+        assert!(
+            stderr.contains("helper-identity-mismatch")
+                && stderr.contains("required feature cancel"),
+            "{stderr}"
+        );
+        assert!(
+            !directory.path().join("provider-ran").exists(),
+            "a check never resolves the sudo credential"
+        );
+    }
+
     #[test]
     fn deploy_helper_separates_connection_failures_from_helper_failures() {
         if !std::path::Path::new("/usr/bin/ssh").is_file() {

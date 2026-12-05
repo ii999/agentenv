@@ -33,7 +33,7 @@ pub struct SudoArgs {
     /// asset for the destination.
     #[arg(long, value_name = "PATH", requires = "deploy_helper")]
     pub from: Option<PathBuf>,
-    /// Reinstall even when the destination already reports this build.
+    /// Reinstall even when the destination already reports this exact build.
     #[arg(long, requires = "deploy_helper")]
     pub force: bool,
     /// Setup deadline in seconds.
@@ -221,7 +221,7 @@ fn with_remediation(error: AppError, remediation: &str) -> AppError {
             ) =>
         {
             AppError::Sudo(error.append(&format!(
-                "; to install the helper matching this build, run: {remediation}"
+                "; to install a helper compatible with this build, run: {remediation}"
             )))
         }
         other => other,
@@ -402,6 +402,18 @@ fn remote(
     let runtime = runtime()?;
     let (cancel, cancellation) = agentenv::cancel::channel();
     super::signals::install_signal_forwarder(&runtime, cancel, signal_error)?;
+    // Reported as soon as the helper is accepted, before the command's own
+    // output starts. The write is best effort: a closed or failing stderr
+    // must not abort a session whose command has not started yet.
+    let notify = |ready: &sudo::protocol::Ready| {
+        if let Some(update) = sudo::helper_update(ready) {
+            use std::io::Write;
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr
+                .write_all(helper_update_notice(&update, remediation).as_bytes())
+                .and_then(|()| stderr.flush());
+        }
+    };
     let result = runtime.block_on(sudo::client::execute(
         config,
         target,
@@ -409,6 +421,7 @@ fn remote(
         Duration::from_secs(args.connect_timeout_secs),
         Duration::from_secs(args.auth_timeout_secs),
         cancellation,
+        &notify,
     ));
     runtime.shutdown_timeout(Duration::from_millis(100));
     let outcome = result.map_err(|error| with_remediation(error, remediation))?;
@@ -439,8 +452,16 @@ fn remote(
         )
     })?;
     let stdout = if json {
+        let helper_update = sudo::helper_update(&ready).map(|update| {
+            serde_json::json!({
+                "installed_revision": update.installed_revision,
+                "available_revision": sudo::HELPER_REVISION,
+                "command": remediation,
+            })
+        });
         json_line(serde_json::json!({
             "status": "ready", "transport": "ssh", "helper": ready,
+            "helper_update": helper_update,
             "sudo_authentication": "not-attempted"
         }))
     } else {
@@ -451,6 +472,18 @@ fn remote(
         )
     };
     Ok(Output::success(stdout, String::new()))
+}
+
+/// The connect-time notice for a compatible helper older than the one this
+/// build ships. The helper's own report is untrusted text, so its build is
+/// rendered through [`plain_value`].
+fn helper_update_notice(update: &sudo::HelperUpdate, remediation: &str) -> String {
+    format!(
+        "sudo-helper: update-available: the remote helper is revision {} (agentenv {}) and this agentenv ships revision {} with compatible helper changes; this session continues with the installed helper. To update it, run: {remediation}\n",
+        update.installed_revision,
+        plain_value(&update.installed_build),
+        sudo::HELPER_REVISION,
+    )
 }
 
 fn signal_error() -> AppError {

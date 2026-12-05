@@ -101,8 +101,14 @@ jobs:
             echo "$1: $actual"
           }
           expect agentenv --version "agentenv ${RELEASE_VERSION}"
-          expect agentenv-sudo-helper --identity "agentenv-sudo-helper 1 ${RELEASE_VERSION}"
-          expect agentenv-ssh-askpass --identity "agentenv-ssh-askpass 1 ${RELEASE_VERSION}"
+          # Companion identities carry their protocol versions; read them from
+          # the source this release was built from.
+          sudo_protocol=$(sed -n 's/^pub const VERSION: u16 = \([0-9][0-9]*\);$/\1/p' src/sudo/protocol.rs)
+          askpass_protocol=$(sed -n 's/^const ASKPASS_PROTOCOL_VERSION: u16 = \([0-9][0-9]*\);$/\1/p' src/sudo/ssh_askpass.rs)
+          [ -n "$sudo_protocol" ] && [ -n "$askpass_protocol" ] \
+            || { echo "cannot read the companion protocol versions from the source" >&2; exit 1; }
+          expect agentenv-sudo-helper --identity "agentenv-sudo-helper ${sudo_protocol} ${RELEASE_VERSION}"
+          expect agentenv-ssh-askpass --identity "agentenv-ssh-askpass ${askpass_protocol} ${RELEASE_VERSION}"
           case "$RELEASE_TARGET" in
             *apple*) expect agentenv-keychain-helper --identity "agentenv-keychain-helper 1" ;;
           esac

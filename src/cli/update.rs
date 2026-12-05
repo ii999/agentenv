@@ -69,11 +69,18 @@ pub(super) fn execute(
             Ok(Output::success(stdout, String::new()))
         }
         Outcome::Updated(report) => {
-            let redeployments = helper_redeployments(env);
+            // Compatible helper changes are suggested when a target connects;
+            // only an incompatible release lists every SSH target here.
+            let reason = redeployment_reason(&report);
+            let redeployments = if reason.is_some() {
+                helper_redeployments(env)
+            } else {
+                Vec::new()
+            };
             let stdout = if json {
                 json_line(report_json(&report, &redeployments))
             } else {
-                report_text(&report, &redeployments)
+                report_text(&report, reason.as_deref(), &redeployments)
             };
             let status = if report.skill_failures.is_empty() {
                 0
@@ -119,7 +126,33 @@ fn status_json(status: &Status) -> Value {
     })
 }
 
-/// One SSH sudo target whose remote helper must match the new build again.
+/// The last release whose client accepts only a remote sudo helper built by
+/// that same release; later clients accept any helper of their protocol.
+const LAST_EXACT_HELPER_RELEASE: semver::Version = semver::Version::new(0, 6, 0);
+
+/// Why helpers deployed for the previous build stop working with the
+/// installed release, or `None` when they keep working: the release speaks
+/// another helper protocol, or the update moves down to a release whose client
+/// requires a helper from itself.
+fn redeployment_reason(report: &Report) -> Option<String> {
+    if report.sudo_helper_protocol != agentenv::sudo::PROTOCOL_VERSION {
+        Some(format!(
+            "This release changes the remote sudo helper protocol from {} to {}, so helpers deployed earlier no longer work with it",
+            agentenv::sudo::PROTOCOL_VERSION,
+            report.sudo_helper_protocol
+        ))
+    } else if report.to < report.from && report.to <= LAST_EXACT_HELPER_RELEASE {
+        Some(format!(
+            "agentenv {} accepts only remote sudo helpers built by the same release",
+            report.to
+        ))
+    } else {
+        None
+    }
+}
+
+/// One SSH sudo target whose remote helper the installed release cannot use
+/// and that must be redeployed for it.
 struct HelperRedeployment {
     profile: String,
     entry: String,
@@ -137,7 +170,7 @@ impl HelperRedeployment {
 
 /// The SSH sudo targets of the configuration this executable would load.
 /// The update never touches a remote host; this only names the explicit
-/// commands that bring the remote helpers back to this build. A missing or
+/// commands that bring the remote helpers to the new protocol. A missing or
 /// invalid configuration is `agentenv validate`'s business and yields none.
 fn helper_redeployments(env: &impl Fn(&str) -> Option<String>) -> Vec<HelperRedeployment> {
     let Ok(config) = Config::load(None, env) else {
@@ -159,7 +192,11 @@ fn helper_redeployments(env: &impl Fn(&str) -> Option<String>) -> Vec<HelperRede
     targets
 }
 
-fn report_text(report: &Report, redeployments: &[HelperRedeployment]) -> String {
+fn report_text(
+    report: &Report,
+    reason: Option<&str>,
+    redeployments: &[HelperRedeployment],
+) -> String {
     let mut text = format!(
         "Updated agentenv {} -> {} at {}\n",
         report.from,
@@ -179,8 +216,8 @@ fn report_text(report: &Report, redeployments: &[HelperRedeployment]) -> String 
             failure.error
         ));
     }
-    if !redeployments.is_empty() {
-        text.push_str("Remote sudo helpers must match this build again; run, per SSH target:\n");
+    if let (Some(reason), false) = (reason, redeployments.is_empty()) {
+        text.push_str(&format!("{reason}; run, per SSH target:\n"));
         for redeployment in redeployments {
             text.push_str(&format!("  {}\n", redeployment.command()));
         }
@@ -200,6 +237,7 @@ fn report_json(report: &Report, redeployments: &[HelperRedeployment]) -> Value {
             .iter()
             .map(|failure| json!({ "path": failure.path, "error": failure.error }))
             .collect::<Vec<_>>(),
+        "sudo_helper_protocol": report.sudo_helper_protocol,
         "helper_redeployments": redeployments
             .iter()
             .map(|redeployment| json!({
@@ -209,4 +247,46 @@ fn report_json(report: &Report, redeployments: &[HelperRedeployment]) -> Value {
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(from: &str, to: &str, sudo_helper_protocol: u16) -> Report {
+        Report {
+            from: semver::Version::parse(from).unwrap(),
+            to: semver::Version::parse(to).unwrap(),
+            tag: format!("v{to}"),
+            binary: std::path::PathBuf::from("/bin/agentenv"),
+            skills: Vec::new(),
+            skill_failures: Vec::new(),
+            sudo_helper_protocol,
+        }
+    }
+
+    #[test]
+    fn redeployment_is_needed_only_for_another_protocol_or_an_exact_helper_release() {
+        let current = agentenv::sudo::PROTOCOL_VERSION;
+        assert_eq!(
+            redeployment_reason(&report("0.7.0", "99.0.0", current)),
+            None
+        );
+        assert_eq!(
+            redeployment_reason(&report("0.7.0", "0.6.1", current)),
+            None
+        );
+        // Reinstalling the running version is never a downgrade.
+        assert_eq!(
+            redeployment_reason(&report("0.6.0", "0.6.0", current)),
+            None
+        );
+        assert!(redeployment_reason(&report("0.7.0", "99.0.0", current + 1))
+            .unwrap()
+            .contains(&format!("from {current} to {}", current + 1)));
+        assert!(redeployment_reason(&report("0.7.0", "0.6.0", current))
+            .unwrap()
+            .contains("agentenv 0.6.0 accepts only"));
+        assert!(redeployment_reason(&report("0.7.0", "0.5.0", current)).is_some());
+    }
 }

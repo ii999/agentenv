@@ -28,7 +28,41 @@ pub mod transport;
 #[cfg(unix)]
 mod unix;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Version of the contract between the client and the remote helper: the
+/// frame format, every message shape, the required features, and the
+/// `--identity` line. Raise it for any change an existing peer cannot handle.
+/// A client refuses a helper that reports a different protocol, so this is
+/// the only change that forces a helper redeployment. See
+/// `docs/design/helper-deployment.md`.
+pub const PROTOCOL_VERSION: u16 = protocol::VERSION;
+
+/// Revision of the remote helper's behavior within [`PROTOCOL_VERSION`].
+/// Raise it when the helper itself changes in a way older peers still
+/// interoperate with, such as a fix in how it runs sudo; clients connected to
+/// a helper reporting a lower revision keep working and suggest redeploying.
+/// Leave it alone for client-only changes, and restart it at 1 when the
+/// protocol changes.
+pub const HELPER_REVISION: u32 = 1;
+
+/// A connected helper that speaks this build's protocol but reports a lower
+/// [`HELPER_REVISION`], so redeploying it brings compatible helper changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperUpdate {
+    /// The revision the connected helper reported.
+    pub installed_revision: u32,
+    /// The release version the connected helper reported; informational only.
+    pub installed_build: String,
+}
+
+/// The redeployment this build suggests for a helper that already passed the
+/// compatibility check, or `None` when the helper is at least as recent.
+pub fn helper_update(ready: &protocol::Ready) -> Option<HelperUpdate> {
+    (ready.revision < HELPER_REVISION).then(|| HelperUpdate {
+        installed_revision: ready.revision,
+        installed_build: ready.build.clone(),
+    })
+}
+
 pub const SUDO_PASSWORD_LIMIT: usize = 255;
 pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(60);

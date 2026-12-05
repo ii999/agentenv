@@ -21,6 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 
+use agentenv::sudo::PROTOCOL_VERSION;
 use assert_cmd::cargo::cargo_bin;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -74,6 +75,20 @@ impl Server {
         current_bundle: bool,
         omit: Option<&str>,
     ) {
+        self.publish_with_sudo_helper(tag, skill_text, digest_override, current_bundle, omit, None);
+    }
+
+    /// [`Server::publish`], packaging `sudo_helper` as the sudo helper
+    /// executable instead of the built one when it is given.
+    fn publish_with_sudo_helper(
+        &self,
+        tag: &str,
+        skill_text: Option<&str>,
+        digest_override: Option<&str>,
+        current_bundle: bool,
+        omit: Option<&str>,
+        sudo_helper: Option<&str>,
+    ) {
         let stem = format!("agentenv-{tag}-{TARGET}");
         let staging = self.root.path().join("staging").join(&stem);
         fs::create_dir_all(&staging).expect("staging dir");
@@ -86,6 +101,17 @@ impl Server {
         for name in ["agentenv-sudo-helper", "agentenv-ssh-askpass"] {
             let packaged = format!("{name}{}", std::env::consts::EXE_SUFFIX);
             if omit == Some(name) {
+                continue;
+            }
+            if let (Some(script), "agentenv-sudo-helper") = (sudo_helper, name) {
+                let path = staging.join(packaged);
+                fs::write(&path, script).expect("sudo helper written");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                        .expect("sudo helper mode");
+                }
                 continue;
             }
             fs::copy(cargo_bin(name), staging.join(packaged)).expect("companion copied");
@@ -396,7 +422,7 @@ fn update_replaces_the_binary_and_installed_skills_only() {
 }
 
 #[test]
-fn update_names_the_ssh_sudo_targets_whose_helpers_need_redeployment() {
+fn update_names_ssh_sudo_targets_only_when_the_helper_protocol_changes() {
     let server = Server::start();
     server.publish(&format!("v{CURRENT}"), Some("skill"), None, true, None);
     let install = Install::new(&["bin"]);
@@ -463,9 +489,35 @@ use_agent = true
         fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).expect("config mode");
     }
 
+    // A release whose helper speaks this protocol keeps deployed helpers.
     let run = install.run(&server, &["--json", "update", "--force"]);
     assert_exit(&run, 0, "update succeeds");
     let report: serde_json::Value = serde_json::from_str(run.stdout.trim()).expect("JSON report");
+    assert_eq!(report["sudo_helper_protocol"], PROTOCOL_VERSION);
+    assert_eq!(report["helper_redeployments"], serde_json::json!([]));
+    let run = install.run(&server, &["update", "--force"]);
+    assert_exit(&run, 0, "update succeeds");
+    assert!(!run.stdout.contains("--deploy-helper"), "{}", run.stdout);
+
+    // The packaged helper is a script, so the protocol change runs on Unix.
+    if cfg!(windows) {
+        return;
+    }
+    let next_protocol = PROTOCOL_VERSION + 1;
+    server.publish_with_sudo_helper(
+        &format!("v{CURRENT}"),
+        Some("skill"),
+        None,
+        true,
+        None,
+        Some(&format!(
+            "#!/bin/sh\necho 'agentenv-sudo-helper {next_protocol} {CURRENT}'\n"
+        )),
+    );
+    let run = install.run(&server, &["--json", "update", "--force"]);
+    assert_exit(&run, 0, "update succeeds");
+    let report: serde_json::Value = serde_json::from_str(run.stdout.trim()).expect("JSON report");
+    assert_eq!(report["sudo_helper_protocol"], next_protocol);
     assert_eq!(
         report["helper_redeployments"],
         serde_json::json!([{
@@ -477,6 +529,11 @@ use_agent = true
     );
     let run = install.run(&server, &["update", "--force"]);
     assert_exit(&run, 0, "update succeeds");
+    assert_mentions(
+        &run,
+        &format!("protocol from {PROTOCOL_VERSION} to {next_protocol}"),
+        "the text report names the protocol change",
+    );
     assert_mentions(
         &run,
         "agentenv --profile=work sudo --with=prod_admin --deploy-helper",

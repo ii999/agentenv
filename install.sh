@@ -118,9 +118,16 @@ for binary in "${binaries[@]}"; do
 done
 [[ "$("$extracted"/agentenv --version)" == "agentenv $release_version" ]] \
     || fail "$asset contains a mismatched agentenv executable"
-[[ "$("$extracted"/agentenv-sudo-helper --identity)" == "agentenv-sudo-helper 1 $release_version" ]] \
+# A companion reports "<name> <protocol> <release version>". Releases may
+# change a protocol, so only the name and the release version are pinned.
+companion_matches() {
+    local identity
+    identity="$("$extracted/$1" --identity)" || return 1
+    [[ "$identity" =~ ^$1\ [0-9]+\ (.+)$ && "${BASH_REMATCH[1]}" == "$release_version" ]]
+}
+companion_matches agentenv-sudo-helper \
     || fail "$asset contains a mismatched sudo helper"
-[[ "$("$extracted"/agentenv-ssh-askpass --identity)" == "agentenv-ssh-askpass 1 $release_version" ]] \
+companion_matches agentenv-ssh-askpass \
     || fail "$asset contains a mismatched SSH askpass helper"
 
 if [[ "$os" == Darwin ]]; then
