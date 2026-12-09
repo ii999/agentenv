@@ -105,7 +105,10 @@ async fn timeout_and_task_cancellation_reap_owned_resolvers() {
         argv: vec![
             "/bin/sh".into(),
             "-c".into(),
-            "printf '%s' \"$PPID\" >\"$1\"; sleep 30; printf late-value".into(),
+            // Publish the PID with a rename so the test never observes a
+            // created-but-empty file.
+            "printf '%s' \"$PPID\" >\"$1.tmp\" && mv \"$1.tmp\" \"$1\"; sleep 30; printf late-value"
+                .into(),
             "resolver-fixture".into(),
             pid_file.to_str().unwrap().into(),
         ],
