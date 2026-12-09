@@ -6,9 +6,11 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use crate::credential::{KeychainFailure, KeychainOperation, KeychainReason, Secret};
+use crate::credential::{
+    KeychainFailure, KeychainOperation, KeychainReason, Secret, StoredDeletion,
+};
 
-use super::installation;
+use super::installation::{self, InstalledHelper};
 use super::native::{Diagnostic, UnlockReport};
 use super::protocol::{self, Reply, ReplyFrame, Request};
 
@@ -21,16 +23,22 @@ impl Drop for Helper {
     }
 }
 
-fn exchange(request: Request, secret: Option<&Secret>) -> Result<ReplyFrame, KeychainFailure> {
-    let operation = match request {
+fn operation_of(request: &Request) -> KeychainOperation {
+    match request {
         Request::Read { .. } => KeychainOperation::Read,
         Request::Store { .. } => KeychainOperation::Store,
         Request::Status => KeychainOperation::Status,
         Request::Unlock => KeychainOperation::Unlock,
+        Request::Delete { .. } => KeychainOperation::Delete,
         #[cfg(all(feature = "test-support", debug_assertions))]
         Request::DeleteFixture { .. } => KeychainOperation::Store,
-    };
-    let installed = installation::installed_helper().map_err(|_| {
+    }
+}
+
+/// Verifies the installed helper and holds the shared installation lock for
+/// the caller's exchange.
+fn acquire() -> Result<InstalledHelper, KeychainFailure> {
+    installation::installed_helper().map_err(|_| {
         let exists = installation::state_directory()
             .map(|directory| installation::has_installation(&directory))
             .unwrap_or(false);
@@ -42,7 +50,19 @@ fn exchange(request: Request, secret: Option<&Secret>) -> Result<ReplyFrame, Key
             },
             KeychainOperation::Connect,
         )
-    })?;
+    })
+}
+
+fn exchange(request: Request, secret: Option<&Secret>) -> Result<ReplyFrame, KeychainFailure> {
+    exchange_with(acquire()?, request, secret)
+}
+
+fn exchange_with(
+    installed: InstalledHelper,
+    request: Request,
+    secret: Option<&Secret>,
+) -> Result<ReplyFrame, KeychainFailure> {
+    let operation = operation_of(&request);
     let failed = || KeychainFailure::new(KeychainReason::Transport, operation);
     let (mut parent, child) = UnixStream::pair().map_err(|_| failed())?;
     parent
@@ -97,10 +117,10 @@ fn exchange(request: Request, secret: Option<&Secret>) -> Result<ReplyFrame, Key
     drop(child);
     let incomplete = || {
         KeychainFailure::new(
-            if matches!(request, Request::Store { .. }) {
-                KeychainReason::StoreUnconfirmed
-            } else {
-                KeychainReason::Transport
+            match request {
+                Request::Store { .. } => KeychainReason::StoreUnconfirmed,
+                Request::Delete { .. } => KeychainReason::DeleteUnconfirmed,
+                _ => KeychainReason::Transport,
             },
             operation,
         )
@@ -147,6 +167,38 @@ pub(crate) fn store(service: &str, account: &str, secret: &Secret) -> Result<(),
         _ => Err(KeychainFailure::new(
             KeychainReason::StoreUnconfirmed,
             KeychainOperation::Store,
+        )),
+    }
+}
+
+/// Deletes a stored item through a helper that serves deletion. An older
+/// installed helper is refused before any request is sent, because it would
+/// reject the unknown operation without a structured reply.
+pub(crate) fn delete(service: &str, account: &str) -> Result<StoredDeletion, KeychainFailure> {
+    let installed = acquire()?;
+    let revision = installation::helper_revision(&installed.path).map_err(|_| {
+        KeychainFailure::new(KeychainReason::HelperInvalid, KeychainOperation::Connect)
+    })?;
+    if revision < protocol::DELETE_REVISION {
+        return Err(KeychainFailure::new(
+            KeychainReason::HelperOutdated,
+            KeychainOperation::Delete,
+        ));
+    }
+    let response = exchange_with(
+        installed,
+        Request::Delete {
+            service: service.into(),
+            account: account.into(),
+        },
+        None,
+    )?;
+    match response.metadata {
+        Reply::Deleted { found: true } => Ok(StoredDeletion::Deleted),
+        Reply::Deleted { found: false } => Ok(StoredDeletion::Absent),
+        _ => Err(KeychainFailure::new(
+            KeychainReason::DeleteUnconfirmed,
+            KeychainOperation::Delete,
         )),
     }
 }

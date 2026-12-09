@@ -1,5 +1,5 @@
 use crate::credential::shallow::keychain_status;
-use crate::credential::{ConfidentialError, Provider, Secret, Status};
+use crate::credential::{ConfidentialError, Provider, Secret, Status, StoredDeletion};
 use crate::error::AppError;
 
 #[cfg(all(feature = "test-support", debug_assertions))]
@@ -38,6 +38,14 @@ impl KeychainProvider {
         AppError::Credential(format!(
             "keychain credential '{}' for service '{}' and account '{}' could not be stored: {error}; check the platform keychain and retry 'agentenv credential set {}'",
             self.credential_name, self.service, self.account, self.credential_name
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn delete_error(&self, error: impl std::fmt::Display) -> AppError {
+        AppError::Credential(format!(
+            "keychain credential '{}' for service '{}' and account '{}' could not be deleted: {error}; check the platform keychain and retry",
+            self.credential_name, self.service, self.account
         ))
     }
 
@@ -119,6 +127,32 @@ impl Provider for KeychainProvider {
             entry
                 .set_password(value.as_str())
                 .map_err(|error| self.write_error(error))
+        }
+    }
+}
+
+impl KeychainProvider {
+    /// Deletes the stored item. A missing item is reported as
+    /// [`StoredDeletion::Absent`] rather than an error, so a removal that
+    /// was interrupted after the delete can be retried.
+    pub(crate) fn delete(&self) -> Result<StoredDeletion, AppError> {
+        #[cfg(all(feature = "test-support", debug_assertions))]
+        if let Some(store) = TestStore::from_environment() {
+            return store.delete(&self.service, &self.account);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::client::delete(&self.service, &self.account).map_err(AppError::Keychain)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let entry = keyring::Entry::new(&self.service, &self.account)
+                .map_err(|error| self.delete_error(error))?;
+            match entry.delete_credential() {
+                Ok(()) => Ok(StoredDeletion::Deleted),
+                Err(keyring::Error::NoEntry) => Ok(StoredDeletion::Absent),
+                Err(other) => Err(self.delete_error(other)),
+            }
         }
     }
 }

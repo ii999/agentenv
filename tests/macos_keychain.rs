@@ -285,6 +285,72 @@ fn native_helper_preserves_values_and_setup_and_classifies_lock_and_store_failur
 }
 
 #[test]
+fn credential_remove_deletes_the_native_item_through_the_helper() {
+    let _interaction = KEYCHAIN_INTERACTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+    let fixture = Fixture::new();
+    success(&fixture.setup(false));
+    let status = fixture.run(&["keychain", "status", "--json"]);
+    success(&status);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["helper"]["details"]["revision"], 2);
+
+    success(&fixture.store("native-remove-value", false));
+    success(&fixture.run(&["unset", "token"]));
+    let removed = fixture.run(&[
+        "credential",
+        "remove",
+        "fixture",
+        "--delete-stored",
+        "--yes",
+    ]);
+    success(&removed);
+    let stdout = String::from_utf8_lossy(&removed.stdout);
+    assert!(stdout.contains("Deleted the keychain value"), "{stdout}");
+    assert!(!fs::read_to_string(&fixture.config)
+        .unwrap()
+        .contains("[credentials.fixture]"));
+    assert_eq!(
+        fixture
+            .keychain
+            .find_generic_password("agentenv-test-native-helper", "fixture")
+            .map(|_| ())
+            .unwrap_err()
+            .code(),
+        -25300,
+        "the item no longer exists"
+    );
+
+    // A definition whose item is already gone is still removed.
+    success(&fixture.run(&[
+        "credential",
+        "add",
+        "fixture",
+        "--description",
+        "Synthetic native credential.",
+        "--provider",
+        "keychain",
+        "--service",
+        "agentenv-test-native-helper",
+        "--account",
+        "fixture",
+        "--inject-as",
+        "AGENTENV_SYNTHETIC_TOKEN",
+    ]));
+    let absent = fixture.run(&[
+        "credential",
+        "remove",
+        "fixture",
+        "--delete-stored",
+        "--yes",
+    ]);
+    success(&absent);
+    assert!(String::from_utf8_lossy(&absent.stdout).contains("No keychain value was stored"));
+}
+
+#[test]
 fn helper_refuses_an_invocation_without_a_private_channel() {
     let output = Command::new(cargo_bin("agentenv-keychain-helper"))
         .arg("--serve")

@@ -75,8 +75,14 @@ pub(super) fn execute(args: KeychainArgs, json: bool) -> Result<Output, AppError
             } else {
                 let helper = match helper {
                     Ok(Some(report)) => format!(
-                        "Credential helper: verified at {}\n",
+                        "Credential helper: verified at {} (revision {}{})\n",
                         report.helper.display(),
+                        report.revision,
+                        if report.revision < macos::DELETE_REVISION {
+                            "; credential deletion needs 'agentenv keychain setup --replace-helper'"
+                        } else {
+                            ""
+                        },
                     ),
                     Ok(None) => {
                         "Credential helper: not installed; run 'agentenv keychain setup'.\n".into()

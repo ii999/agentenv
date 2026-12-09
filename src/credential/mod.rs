@@ -76,3 +76,72 @@ pub fn provider_for(definition: &CredentialDef) -> Box<dyn Provider> {
         )),
     }
 }
+
+/// The result of deleting a credential's stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredDeletion {
+    /// The credential store held a value and it was deleted.
+    Deleted,
+    /// The credential store held no value for the definition.
+    Absent,
+}
+
+/// Whether two keychain `(service, account)` selectors name the same platform
+/// credential store item. Windows Credential Manager stores both as one
+/// case-insensitive target `<account>.<service>`, so distinct selectors can
+/// collide there; macOS Keychain and the Secret Service keep the two fields
+/// apart.
+pub fn same_keychain_item(left: (&str, &str), right: (&str, &str)) -> bool {
+    if cfg!(windows) {
+        windows_target(left) == windows_target(right)
+    } else {
+        left == right
+    }
+}
+
+/// The case-folded target name the Windows keyring store derives from a
+/// selector (an empty prefix and suffix around a `.` divider).
+fn windows_target((service, account): (&str, &str)) -> String {
+    format!("{account}.{service}").to_lowercase()
+}
+
+/// Deletes the value a keychain definition reads from the platform credential
+/// store. Env and command credentials are managed outside agentenv and are
+/// refused with a usage error.
+pub fn delete_stored(definition: &CredentialDef) -> Result<StoredDeletion, AppError> {
+    match &definition.provider {
+        ProviderDef::Keychain { service, account } => keychain::KeychainProvider::new(
+            definition.name.clone(),
+            service.clone(),
+            account.clone(),
+        )
+        .delete(),
+        other => Err(AppError::Usage(format!(
+            "credential '{}' uses the {} provider, whose value agentenv does not store; drop \
+             --delete-stored and remove the value with that provider's own tooling",
+            definition.name,
+            other.kind()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod storage_identity_tests {
+    use super::windows_target;
+
+    #[test]
+    fn distinct_selectors_can_share_a_windows_target() {
+        assert_eq!(
+            windows_target(("corp.api", "deploy")),
+            windows_target(("api", "deploy.corp"))
+        );
+        assert_eq!(
+            windows_target(("Service", "Account")),
+            windows_target(("service", "account"))
+        );
+        assert_ne!(
+            windows_target(("service", "a")),
+            windows_target(("service", "b"))
+        );
+    }
+}

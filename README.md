@@ -201,7 +201,16 @@ agentenv keychain setup --replace-helper
 
 Replacing the helper can require authorization for existing items again.
 Use this operation for an intended helper upgrade or repair, rather than for
-an ordinary locked-Keychain error. `--from <file>` selects a helper candidate
+an ordinary locked-Keychain error.
+
+The helper reports an operation revision, which `agentenv keychain status`
+shows. Revision 1 helpers, installed by agentenv 0.7.0 and earlier, read and
+store credentials. Revision 2 adds the deletion behind
+`credential remove --delete-stored`. A preserved revision 1 helper keeps
+serving reads and stores after an update; only deletion is refused, with a
+pointer to `agentenv keychain setup --replace-helper`. If you would rather not
+reauthorize existing items, delete the value in Keychain Access instead and
+run `credential remove` without `--delete-stored`. `--from <file>` selects a helper candidate
 from another complete release or source build; invalid explicit input fails.
 
 Helper state lives in `$XDG_DATA_HOME/agentenv/macos-keychain`, or
@@ -827,8 +836,13 @@ Every write is validated as a whole file before anything touches disk: a
 mutation whose result would not pass `agentenv validate`'s schema rules is
 refused and the file stays byte-identical. Writes preserve comments, blank
 lines, and key order, replace the file atomically, and keep its permission
-bits. There is no file locking; concurrent writers are not coordinated, and
-the last writer wins.
+bits. Write commands take an exclusive lock on a hidden sibling file,
+`.<config file name>.agentenv-lock`, from reading the config until the
+replacement is written, so concurrent agentenv writes run one after another
+and none is lost. A command that has to wait says so on stderr. The lock file
+is created on first write and left in place. Editors and other tools do not
+take the lock; a change they save while a write command is running can be
+overwritten, and reads never wait.
 
 Credential commands are:
 
@@ -848,6 +862,7 @@ agentenv credential add <name> --description "<text>" --provider keychain \
     --service <service> --account <account> --usage sudo [--usage ssh-password]
 agentenv credential update <name> --usage <environment|sudo|ssh-password> \
     [--usage <purpose> ...] [--inject-as <ENV>]
+agentenv credential remove <name> [--delete-stored [--yes]]
 agentenv credential fill --capabilities --json
 agentenv credential fill <name> --backend cdp --endpoint <http://127.0.0.1:port> \
     --page-url <url> [--page-match exact|origin-path] [--context-index <n>] \
@@ -954,6 +969,36 @@ refuses tool pipes.
 
 `credential update` replaces only the permitted-purpose metadata and validates
 the whole file before writing; it never resolves or changes the saved value.
+
+`credential remove` deletes a credential definition from the config file. It
+refuses while any profile entry still references the credential, including a
+sudo target's `credential` and an SSH target's password login, and lists every
+referencing path so you can remove or replace those references first. Without
+`--delete-stored`, the stored value stays in the platform credential store and
+the command says so for keychain credentials.
+
+`--delete-stored` also deletes the keychain value the definition reads. The
+deletion cannot be undone, so the command asks for confirmation at a terminal;
+without a terminal it requires `--yes`. It applies only to the keychain
+provider and is refused when another definition reads the same service and
+account (on Windows, two selectors share an item when their
+`<account>.<service>` Credential Manager targets match). The config file is
+written first and the value deleted second, so a removal that cannot write
+the file leaves both unchanged. When the credential store refuses the
+deletion, the definition is restored. When the macOS credential helper does
+not confirm a deletion, the value may or may not be gone and the definition
+stays removed; run the command again after re-adding the definition, or check
+the item in Keychain Access. Removal holds the config write lock until the
+deletion has an outcome, so another agentenv command cannot add a definition
+for the item in the meantime. Editors do not take the lock: the command checks
+once, just before asking the credential store to delete, that the file still
+holds what it wrote, and keeps the value and fails if it does not. A change an
+editor saves after that check, for example while the macOS unlock window is
+open, is not detected. A value that is
+already absent is reported and the definition is still removed. On macOS,
+deletion needs credential helper revision 2 or later; see
+[macOS Keychain access](#macos-keychain-access).
+
 `credential fill` delivers a credential into a browser field; see
 [Credential filling](#credential-filling).
 `credential list --json` reports an additive `usages` array and always includes

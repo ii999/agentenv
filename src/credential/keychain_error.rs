@@ -20,6 +20,8 @@ pub enum KeychainReason {
     HelperInvalid,
     Transport,
     StoreUnconfirmed,
+    DeleteUnconfirmed,
+    HelperOutdated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,7 @@ pub enum KeychainOperation {
     Status,
     Unlock,
     Connect,
+    Delete,
 }
 
 /// This type never holds provider output, passwords, or system error strings.
@@ -111,6 +114,14 @@ impl fmt::Display for KeychainFailure {
             KeychainReason::Transport => (
                 "the macOS credential helper did not complete its response",
                 "run 'agentenv keychain status --json' and retry the read after repairing the helper",
+            ),
+            KeychainReason::DeleteUnconfirmed => (
+                "the macOS credential helper did not confirm the deletion; the value may have been deleted",
+                "the definition stays removed; check the item in Keychain Access and delete it there if it remains",
+            ),
+            KeychainReason::HelperOutdated => (
+                "the installed macOS credential helper predates credential deletion",
+                "run 'agentenv keychain setup --replace-helper' to install this release's helper (macOS may ask to authorize existing credentials again), or delete the item in Keychain Access",
             ),
             KeychainReason::StoreUnconfirmed => (
                 "the macOS credential helper did not confirm the save; the value may have been stored",

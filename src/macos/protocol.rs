@@ -9,7 +9,20 @@ use crate::credential::{CapturedSecret, KeychainFailure, Secret};
 
 use super::native::{Diagnostic, UnlockReport};
 
+/// Version of the helper frame format and its receipt. Raise it only for a
+/// change an installed helper cannot handle: every credential operation
+/// refuses a helper whose receipt records another protocol.
 pub const VERSION: u32 = 1;
+/// Revision of the helper's operations within [`VERSION`]. Revision 1 serves
+/// read, store, status, and unlock; revision 2 adds delete. An installed
+/// helper with a lower revision keeps serving the operations it has, and the
+/// client refuses newer operations before sending them. The helper prints
+/// its revision for `--revision`; revision 1 helpers refuse that argument.
+pub const REVISION: u32 = 2;
+/// The first revision that serves [`Request::Delete`].
+pub const DELETE_REVISION: u32 = 2;
+/// The `--identity` line. It stays fixed for a protocol: released updaters
+/// compare a downloaded helper's identity byte for byte.
 pub const IDENTITY: &str = "agentenv-keychain-helper 1";
 const MAGIC: &[u8; 5] = b"AEKC\x01";
 const REPLY_LIMIT: usize = 64 * 1024;
@@ -27,6 +40,11 @@ pub(crate) enum Request {
     },
     Status,
     Unlock,
+    /// Requires a helper of at least [`DELETE_REVISION`].
+    Delete {
+        service: String,
+        account: String,
+    },
     #[cfg(all(feature = "test-support", debug_assertions))]
     DeleteFixture {
         service: String,
@@ -45,6 +63,10 @@ pub(crate) enum Reply {
     Unlocked {
         report: UnlockReport,
     },
+    /// `found` is false when no item matched, which is not a failure.
+    Deleted {
+        found: bool,
+    },
     Failed {
         error: KeychainFailure,
     },
@@ -55,6 +77,24 @@ pub(crate) enum Reply {
 pub(crate) struct RequestFrame {
     pub metadata: Request,
     pub secret: Option<Secret>,
+}
+
+/// The revision a helper reports for `--revision`, given its exit code and
+/// output. A revision 1 helper refuses the argument with exit code 1 and no
+/// standard output; anything else unexpected is `None`.
+pub(crate) fn reported_revision(code: Option<i32>, stdout: &[u8]) -> Option<u32> {
+    match code {
+        Some(1) if stdout.is_empty() => Some(1),
+        Some(0) => {
+            let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
+            if line.is_empty() || line.starts_with('0') || !line.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            line.parse::<u32>().ok().filter(|revision| *revision >= 2)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) struct ReplyFrame {
@@ -217,6 +257,27 @@ mod tests {
                 .as_str(),
             value
         );
+    }
+
+    #[test]
+    fn reported_revision_recognizes_legacy_refusals_and_current_helpers() {
+        assert_eq!(reported_revision(Some(1), b""), Some(1));
+        assert_eq!(
+            reported_revision(Some(0), format!("{REVISION}\n").as_bytes()),
+            Some(REVISION)
+        );
+        for (code, stdout) in [
+            (Some(1), &b"1\n"[..]),
+            (Some(4), b""),
+            (None, b""),
+            (Some(0), b"2"),
+            (Some(0), b"1\n"),
+            (Some(0), b"02\n"),
+            (Some(0), b"\n"),
+            (Some(0), b"2 extra\n"),
+        ] {
+            assert_eq!(reported_revision(code, stdout), None, "{code:?} {stdout:?}");
+        }
     }
 
     #[test]

@@ -201,6 +201,8 @@ pub enum CredentialCommand {
     Add(CredentialAddArgs),
     /// Replace a credential definition's permitted usages without reading its value.
     Update(CredentialUpdateArgs),
+    /// Remove a credential definition that no profile entry references.
+    Remove(CredentialRemoveArgs),
     /// Deliver a credential into a browser or desktop destination without printing it.
     Fill(fill::CredentialFillArgs),
 }
@@ -222,6 +224,17 @@ pub struct CredentialUpdateArgs {
     /// Required when selecting environment usage; forbidden otherwise.
     #[arg(long = "inject-as", value_name = "ENV")]
     pub inject_as: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CredentialRemoveArgs {
+    pub name: String,
+    /// Also delete the keychain value this definition reads. Cannot be undone.
+    #[arg(long)]
+    pub delete_stored: bool,
+    /// Confirm --delete-stored without a terminal prompt.
+    #[arg(long, requires = "delete_stored")]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -320,7 +333,9 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             | Command::Unset { .. }
             | Command::Init
             | Command::Credential(CredentialArgs {
-                command: CredentialCommand::Add(_) | CredentialCommand::Update(_),
+                command: CredentialCommand::Add(_)
+                    | CredentialCommand::Update(_)
+                    | CredentialCommand::Remove(_),
             })
     ) {
         return write::execute(invocation, &env);
@@ -341,7 +356,8 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
         | Command::Unset { .. }
         | Command::Init
         | Command::Credential(CredentialArgs {
-            command: CredentialCommand::Add(_) | CredentialCommand::Update(_),
+            command:
+                CredentialCommand::Add(_) | CredentialCommand::Update(_) | CredentialCommand::Remove(_),
         }) => {
             unreachable!("write commands return before loading the configuration")
         }

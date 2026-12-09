@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::error::AppError;
 
 use super::native;
-use super::protocol::{IDENTITY, VERSION};
+use super::protocol::{self, IDENTITY, VERSION};
 use super::signing::{self, LocalIdentity};
 
 pub const HELPER_NAME: &str = "agentenv-keychain-helper";
@@ -44,6 +44,9 @@ struct Receipt {
 pub struct SetupReport {
     pub helper: PathBuf,
     pub protocol: u32,
+    /// The operation revision the helper reports; see
+    /// [`protocol::REVISION`].
+    pub revision: u32,
     pub certificate_sha1: String,
     pub reused: bool,
     pub replaced: bool,
@@ -236,7 +239,8 @@ pub fn status() -> Result<Option<SetupReport>, AppError> {
     let _lock = lock(&directory, false)?;
     let receipt = read_receipt(&directory)?.ok_or_else(|| error("the credential helper has no receipt; inspect the installation before using '--replace-helper'"))?;
     let path = verify_helper(&directory, &receipt)?;
-    Ok(Some(report(path, &receipt, true, false)))
+    let revision = helper_revision(&path)?;
+    Ok(Some(report(path, &receipt, revision, true, false)))
 }
 
 pub fn setup(source: Option<&Path>, replace: bool) -> Result<SetupReport, AppError> {
@@ -246,7 +250,8 @@ pub fn setup(source: Option<&Path>, replace: bool) -> Result<SetupReport, AppErr
     if let Some(receipt) = read_receipt(directory)? {
         if !replace {
             let path = verify_helper(directory, &receipt)?;
-            return Ok(report(path, &receipt, true, false));
+            let revision = helper_revision(&path)?;
+            return Ok(report(path, &receipt, revision, true, false));
         }
     }
     if has_installation(directory) && !replace {
@@ -324,7 +329,9 @@ pub fn prepare_bundle(directory: &Path, source: Option<&Path>) -> Result<SetupRe
             })?;
     }
     if let Some(receipt) = existing {
-        Ok(report(state.join(HELPER_NAME), &receipt, true, false))
+        let path = state.join(HELPER_NAME);
+        let revision = helper_revision(&path)?;
+        Ok(report(path, &receipt, revision, true, false))
     } else {
         install_helper(
             &state,
@@ -360,6 +367,7 @@ fn helper_source(source: Option<&Path>) -> Result<PathBuf, AppError> {
 struct StagedHelper {
     directory: tempfile::TempDir,
     executable: PathBuf,
+    revision: u32,
 }
 
 fn stage_helper(directory: &Path, source: PathBuf) -> Result<StagedHelper, AppError> {
@@ -403,9 +411,11 @@ fn stage_helper(directory: &Path, source: PathBuf) -> Result<StagedHelper, AppEr
     {
         return Err(error("the release credential helper has an unsupported identity; install a complete compatible release"));
     }
+    let revision = helper_revision(&staged)?;
     Ok(StagedHelper {
         directory: staging,
         executable: staged,
+        revision,
     })
 }
 
@@ -423,6 +433,7 @@ fn install_helper(
     let StagedHelper {
         directory: staging,
         executable: staged,
+        revision,
     } = staged;
     identity
         .sign(&staged, HELPER_IDENTIFIER)
@@ -461,13 +472,38 @@ fn install_helper(
             Err(rollback) => format!("cannot save the credential helper receipt: {}; restoring the previous helper also failed: {rollback}; repair with 'agentenv keychain setup --replace-helper'", cause.error),
         }));
     }
-    Ok(report(path, &receipt, false, had_helper))
+    Ok(report(path, &receipt, revision, false, had_helper))
 }
 
-fn report(path: PathBuf, receipt: &Receipt, reused: bool, replaced: bool) -> SetupReport {
+/// Runs an already verified helper's `--revision` and returns the operation
+/// revision it reports.
+pub(crate) fn helper_revision(path: &Path) -> Result<u32, AppError> {
+    let result = Command::new(path)
+        .arg("--revision")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|cause| {
+            error(format!(
+                "cannot run the credential helper revision check: {cause}"
+            ))
+        })?;
+    protocol::reported_revision(result.status.code(), &result.stdout).ok_or_else(|| {
+        error("the installed credential helper reports an unsupported revision; run 'agentenv keychain setup' to inspect it")
+    })
+}
+
+fn report(
+    path: PathBuf,
+    receipt: &Receipt,
+    revision: u32,
+    reused: bool,
+    replaced: bool,
+) -> SetupReport {
     SetupReport {
         helper: path,
         protocol: receipt.protocol,
+        revision,
         certificate_sha1: receipt.certificate_sha1.clone(),
         reused,
         replaced,
