@@ -1,5 +1,6 @@
 //! Config mutation: the format-preserving read–modify–validate–write
-//! pipeline behind `set`, `unset`, `init`, and `credential add` (SPEC-001 of
+//! pipeline behind `set`, `unset`, `init`, and the `credential add`,
+//! `credential update`, and `credential remove` definition edits (SPEC-001 of
 //! change 002).
 //!
 //! Every mutation follows one path: load and pre-validate the current file,
@@ -24,7 +25,7 @@ use super::model::{
     CredentialUsage, UsageListCheck, UsageRuleViolation,
 };
 use super::validate;
-use super::Config;
+use super::{Config, CredentialDef, Provider};
 use crate::error::{AppError, Violation};
 use crate::path::Segments;
 use crate::project::model::ProjectPin;
@@ -393,6 +394,183 @@ pub fn credential_update(
     ))
 }
 
+/// A `credential remove` mutation that passed every configuration check but
+/// has not been written.
+pub struct PreparedCredentialRemoval {
+    loaded: LoadedDocument,
+    /// The validated replacement file contents.
+    text: String,
+    definition: CredentialDef,
+    shared_store: Vec<String>,
+}
+
+/// A removal written to the config file. It keeps the file's previous
+/// contents so a caller can put the definition back when a later step, such
+/// as deleting the stored value, is refused.
+pub struct PublishedCredentialRemoval {
+    /// Held so no other agentenv writer can add a definition for the removed
+    /// item before the caller finishes with it.
+    _lock: ConfigWriteLock,
+    path: PathBuf,
+    mode: Option<u32>,
+    original: String,
+    written: String,
+    name: String,
+}
+
+impl PreparedCredentialRemoval {
+    /// The definition being removed, as it was loaded.
+    pub fn definition(&self) -> &CredentialDef {
+        &self.definition
+    }
+
+    /// Other keychain definitions that read the same platform credential
+    /// store item, in config-file order. Deleting the stored value would
+    /// break them.
+    pub fn credentials_sharing_store(&self) -> &[String] {
+        &self.shared_store
+    }
+
+    /// Refuses when the config file changed after
+    /// [`prepare_credential_remove`] read it, then atomically replaces it.
+    pub fn publish(self) -> Result<PublishedCredentialRemoval, AppError> {
+        let path = self.loaded.resolved_path;
+        if read_current(&path)? != self.loaded.original {
+            return Err(config_error(
+                path.display().to_string(),
+                format!(
+                    "the config file changed while 'credential remove' was running, so \
+                     nothing was changed; rerun 'agentenv credential remove {}'",
+                    self.definition.name
+                ),
+            ));
+        }
+        atomic_replace(&path, &self.text, self.loaded.mode)?;
+        Ok(PublishedCredentialRemoval {
+            _lock: self.loaded.lock,
+            path,
+            mode: self.loaded.mode,
+            original: self.loaded.original,
+            written: self.text,
+            name: self.definition.name,
+        })
+    }
+
+    /// Publishes the removal and returns the success message.
+    pub fn commit(self) -> Result<String, AppError> {
+        self.publish().map(|published| published.message())
+    }
+}
+
+impl PublishedCredentialRemoval {
+    pub fn message(&self) -> String {
+        format!("Removed credential definition '{}'.\n", self.name)
+    }
+
+    /// Whether the config file still holds exactly what this removal wrote.
+    /// The write lock excludes other agentenv writers; this catches an editor
+    /// or another tool that changed the file.
+    pub fn is_current(&self) -> Result<bool, AppError> {
+        Ok(read_current(&self.path)? == self.written)
+    }
+
+    /// Writes the previous contents back, refusing when the file changed
+    /// after this removal wrote it.
+    pub fn restore(self) -> Result<(), AppError> {
+        if !self.is_current()? {
+            return Err(config_error(
+                self.path.display().to_string(),
+                format!(
+                    "the config file changed after [credentials.{}] was removed, so the \
+                     definition was not restored",
+                    self.name
+                ),
+            ));
+        }
+        atomic_replace(&self.path, &self.original, self.mode)
+    }
+}
+
+fn read_current(path: &Path) -> Result<String, AppError> {
+    fs::read_to_string(path).map_err(|error| {
+        config_error(
+            path.display().to_string(),
+            format!("cannot re-read the config file: {error}"),
+        )
+    })
+}
+
+/// Loads the config, refuses removal while any profile entry (including sudo
+/// targets and SSH logins) references the credential, and validates the file
+/// without the definition. Nothing is written.
+pub fn prepare_credential_remove(
+    name: &str,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<PreparedCredentialRemoval, AppError> {
+    let mut loaded = LoadedDocument::load(env)?;
+    let definition = loaded.config.credential(name).cloned().ok_or_else(|| {
+        AppError::NotFound(format!(
+            "credential '{name}' is not defined; run 'agentenv credential list' to see defined \
+             credentials"
+        ))
+    })?;
+    let references = credential_references(&loaded.config, name);
+    if !references.is_empty() {
+        return Err(AppError::Usage(format!(
+            "credential '{name}' is still referenced by {}; remove or replace those references, \
+             then retry 'agentenv credential remove {name}'",
+            references.join(", ")
+        )));
+    }
+    let shared_store = match &definition.provider {
+        Provider::Keychain { service, account } => loaded
+            .config
+            .credentials
+            .iter()
+            .filter(|other| other.name != name)
+            .filter(|other| {
+                matches!(&other.provider, Provider::Keychain { service: s, account: a }
+                    if crate::credential::same_keychain_item((s, a), (service, account)))
+            })
+            .map(|other| other.name.clone())
+            .collect(),
+        Provider::Env { .. } | Provider::Command { .. } => Vec::new(),
+    };
+    let credentials =
+        existing_table_like_mut(loaded.document.as_table_mut(), &["credentials".to_owned()])
+            .expect("a defined credential lives in the credentials table");
+    credentials.remove(name);
+    let text = loaded.validated_text()?;
+    Ok(PreparedCredentialRemoval {
+        loaded,
+        text,
+        definition,
+        shared_store,
+    })
+}
+
+/// Every `profiles.<profile>.<entry>.<field>` path whose value references
+/// `credential_name`, including sudo-target and SSH login references.
+fn credential_references(config: &Config, credential_name: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for profile in &config.profiles {
+        for (entry_name, value) in &profile.entries {
+            let Some(entry) = value.as_table() else {
+                continue;
+            };
+            super::validate::walk_entry_references(entry, &mut |relative_path, reference| {
+                if reference.is_ok_and(|reference| reference.name == credential_name) {
+                    paths.push(format!(
+                        "profiles.{}.{entry_name}.{relative_path}",
+                        profile.name
+                    ));
+                }
+            });
+        }
+    }
+    paths
+}
+
 /// Checks a usage selection against the credential usage rules before the
 /// file is touched, reporting the first broken rule in CLI terms.
 fn validate_usage_selection(
@@ -480,6 +658,58 @@ fn reject_environment_references(config: &Config, credential_name: &str) -> Resu
     Ok(())
 }
 
+/// Serializes agentenv's own config writers. Each write command holds it
+/// from reading the file until its replacement is written, and
+/// `credential remove --delete-stored` holds it until the stored value's
+/// deletion has an outcome, so no other agentenv write can interleave. The
+/// lock lives on a hidden sibling file, `.<config file name>.agentenv-lock`,
+/// that is created on first use and never removed, because removing a lock
+/// file lets two writers lock different files. Readers take no lock: they
+/// always see a complete file because writes replace it atomically.
+struct ConfigWriteLock {
+    _file: fs::File,
+}
+
+impl ConfigWriteLock {
+    fn acquire(config: &Path) -> Result<Self, AppError> {
+        let failed = |message: String| config_error(config.display().to_string(), message);
+        let (Some(directory), Some(name)) = (config.parent(), config.file_name()) else {
+            return Err(failed("the config path has no parent directory".to_owned()));
+        };
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".agentenv-lock");
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(directory.join(lock_name))
+            .map_err(|error| failed(format!("cannot open the config write lock: {error}")))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "Waiting for another agentenv command to finish writing {}.",
+                    config.display()
+                );
+                file.lock().map_err(|error| {
+                    failed(format!("cannot lock the config file for writing: {error}"))
+                })?;
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(failed(format!(
+                    "cannot lock the config file for writing: {error}"
+                )))
+            }
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 /// A loaded, pre-validated config file ready for one mutation.
 struct LoadedDocument {
     /// The fully symlink-resolved file being replaced.
@@ -487,6 +717,10 @@ struct LoadedDocument {
     /// Unix permission bits of the existing file.
     #[cfg_attr(not(unix), allow(dead_code))]
     mode: Option<u32>,
+    /// Held until the mutation is written or abandoned.
+    lock: ConfigWriteLock,
+    /// The file contents as read, before the mutation.
+    original: String,
     /// The format-preserving document the mutation edits.
     document: DocumentMut,
     /// The typed model of the pre-mutation file (profile and credential
@@ -500,6 +734,7 @@ impl LoadedDocument {
     fn load(env: &impl Fn(&str) -> Option<String>) -> Result<Self, AppError> {
         let path = super::locate::resolve_path(None, env)?;
         let resolved_path = resolve_existing_target(&path)?;
+        let lock = ConfigWriteLock::acquire(&resolved_path)?;
         let text = fs::read_to_string(&resolved_path).map_err(|error| {
             config_error(
                 resolved_path.display().to_string(),
@@ -530,6 +765,8 @@ impl LoadedDocument {
         Ok(Self {
             resolved_path,
             mode,
+            lock,
+            original: text,
             document,
             config,
         })
@@ -538,10 +775,16 @@ impl LoadedDocument {
     /// Serializes the mutated document, re-validates it with the same rule
     /// set as reads, and atomically replaces the file (SPEC-001).
     fn validate_and_persist(self) -> Result<(), AppError> {
+        let text = self.validated_text()?;
+        atomic_replace(&self.resolved_path, &text, self.mode)
+    }
+
+    /// Serializes the mutated document and re-validates it without writing.
+    fn validated_text(&self) -> Result<String, AppError> {
         let text = self.document.to_string();
         let root = super::parse_config(&self.resolved_path, &text)?;
         validate::decode(&root).map_err(AppError::Config)?;
-        atomic_replace(&self.resolved_path, &text, self.mode)
+        Ok(text)
     }
 }
 
@@ -1121,5 +1364,44 @@ mod tests {
         let after = fs::read_to_string(&path).expect("the file reads");
         assert!(!after.contains("[profiles]\n"), "{after}");
         assert!(after.contains("[profiles.work]\n"), "{after}");
+    }
+
+    const REMOVABLE: &str = "version = 1\n\n[credentials.old]\ndescription = \"d\"\nprovider = \"keychain\"\nservice = \"s\"\naccount = \"a\"\ninject_as = \"OLD\"\n";
+
+    #[test]
+    fn publishing_a_removal_refuses_a_file_changed_after_preparation() {
+        let (_dir, path, env) = staged(REMOVABLE);
+        let prepared = prepare_credential_remove("old", &env).expect("the removal prepares");
+        let edited = format!("{REMOVABLE}# edited concurrently\n");
+        fs::write(&path, &edited).expect("the file is edited");
+
+        assert!(prepared.publish().is_err(), "a changed file is refused");
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_published_removal_restores_only_its_own_write() {
+        let (_dir, path, env) = staged(REMOVABLE);
+        let published = prepare_credential_remove("old", &env)
+            .and_then(PreparedCredentialRemoval::publish)
+            .expect("the removal publishes");
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("[credentials.old]"));
+        assert!(published.is_current().unwrap());
+        published.restore().expect("the definition is restored");
+        assert_eq!(fs::read_to_string(&path).unwrap(), REMOVABLE);
+
+        let published = prepare_credential_remove("old", &env)
+            .and_then(PreparedCredentialRemoval::publish)
+            .expect("the removal publishes again");
+        let edited = format!("{}# edited later\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &edited).expect("the file is edited");
+        assert!(!published.is_current().unwrap());
+        assert!(
+            published.restore().is_err(),
+            "a later edit is never overwritten"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 }

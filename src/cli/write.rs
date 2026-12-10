@@ -1,16 +1,20 @@
-//! Execution of the config-write commands (`set`, `unset`, `init`,
-//! `credential add`).
+//! Execution of the config-write commands (`set`, `unset`, `init`, and the
+//! `credential add`, `credential update`, and `credential remove` definition
+//! edits).
+
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use agentenv::config::write as config_write;
 use agentenv::config::write::{
     CredentialAddRequest, CredentialUpdateRequest, ProviderSpec, SetRequest, ValueSpec,
 };
-use agentenv::config::CredentialUsage;
+use agentenv::config::{CredentialUsage, Provider};
+use agentenv::credential::{self, KeychainReason, StoredDeletion};
 use agentenv::error::AppError;
 
 use super::{
     trusted_project_pin, Command, CredentialAddArgs, CredentialArgs, CredentialCommand,
-    CredentialUsageArg, Invocation, Output, ProviderKind, ValueType,
+    CredentialRemoveArgs, CredentialUsageArg, Invocation, Output, ProviderKind, ValueType,
 };
 
 /// Runs a config-write command (`set`, `unset`, `init`, `credential add`).
@@ -31,6 +35,9 @@ pub(super) fn execute(
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Update(_),
         }) => "credential update",
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Remove(_),
+        }) => "credential remove",
         Command::Credential(_) => unreachable!("read credential command routed to writer"),
         _ => unreachable!("write::execute handles only write commands"),
     };
@@ -77,6 +84,9 @@ pub(super) fn execute(
             },
             env,
         )?,
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Remove(args),
+        }) => credential_remove(args, env)?,
         _ => unreachable!("write::execute handles only write commands"),
     };
     Ok(Output {
@@ -84,6 +94,123 @@ pub(super) fn execute(
         stderr: String::new(),
         status: 0,
     })
+}
+
+/// Removes a credential definition and, with `--delete-stored`, its keychain
+/// value. The config file is written first and the value deleted second, so
+/// no failure can leave a definition whose value is gone. A deletion the
+/// provider refuses puts the definition back; an unconfirmed deletion leaves
+/// it removed and says so.
+fn credential_remove(
+    args: CredentialRemoveArgs,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<String, AppError> {
+    let prepared = config_write::prepare_credential_remove(&args.name, env)?;
+    let definition = prepared.definition().clone();
+    let name = &definition.name;
+    let Provider::Keychain { service, account } = &definition.provider else {
+        if args.delete_stored {
+            // Reuses the provider refusal so both paths phrase it the same way.
+            credential::delete_stored(&definition)?;
+        }
+        return prepared.commit();
+    };
+    if !args.delete_stored {
+        let mut message = prepared.commit()?;
+        message.push_str(&format!(
+            "The keychain value for service '{service}' and account '{account}' was kept.\n"
+        ));
+        return Ok(message);
+    }
+    let sharing = prepared.credentials_sharing_store();
+    if !sharing.is_empty() {
+        return Err(AppError::Usage(format!(
+            "credential '{name}' shares its keychain item (service '{service}', account \
+             '{account}') with {}; drop --delete-stored to remove only the definition",
+            sharing
+                .iter()
+                .map(|other| format!("'{other}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    if !args.yes {
+        confirm_stored_deletion(name, service, account)?;
+    }
+    let published = prepared.publish()?;
+    let removed = published.message();
+    let kept =
+        format!("The keychain value for service '{service}' and account '{account}' was kept.");
+    // Another writer may have added a definition for the same item after the
+    // removal was written; its value must survive.
+    if !published.is_current()? {
+        eprint!("{removed}");
+        return Err(AppError::Usage(format!(
+            "the config file changed after the definition was removed, so the value was not \
+             deleted. {kept}"
+        )));
+    }
+    match credential::delete_stored(&definition) {
+        Ok(deletion) => {
+            let stored = match deletion {
+                StoredDeletion::Deleted => format!(
+                    "Deleted the keychain value for service '{service}' and account '{account}'.\n"
+                ),
+                StoredDeletion::Absent => format!(
+                    "No keychain value was stored for service '{service}' and account '{account}'.\n"
+                ),
+            };
+            Ok(format!("{stored}{removed}"))
+        }
+        Err(error) if deletion_unconfirmed(&error) => {
+            eprint!("{removed}");
+            Err(error)
+        }
+        Err(error) => {
+            match published.restore() {
+                Ok(()) => eprintln!(
+                    "The value was not deleted, so the definition of '{name}' was restored."
+                ),
+                Err(restore) => eprintln!("{removed}{restore}. {kept}"),
+            }
+            Err(error)
+        }
+    }
+}
+
+/// A deletion whose outcome is unknown: the item may already be gone, so the
+/// definition must not be restored to point at it.
+fn deletion_unconfirmed(error: &AppError) -> bool {
+    matches!(error, AppError::Keychain(failure) if failure.reason == KeychainReason::DeleteUnconfirmed)
+}
+
+/// Asks at the terminal before an irreversible deletion. Without a terminal
+/// the caller must pass `--yes`.
+fn confirm_stored_deletion(name: &str, service: &str, account: &str) -> Result<(), AppError> {
+    if !io::stdin().is_terminal() {
+        return Err(AppError::Usage(format!(
+            "--delete-stored permanently deletes the keychain value of credential '{name}'; \
+             run the command at a terminal to confirm, or add --yes"
+        )));
+    }
+    let mut stderr = io::stderr();
+    let _ = write!(
+        stderr,
+        "Delete the keychain value of credential '{name}' (service '{service}', account \
+         '{account}')? This cannot be undone. Type 'yes' to continue: "
+    );
+    let _ = stderr.flush();
+    let mut answer = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|error| AppError::Usage(format!("could not read the confirmation: {error}")))?;
+    if answer.trim() != "yes" {
+        return Err(AppError::Usage(
+            "credential removal was not confirmed; nothing was changed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Maps `credential add` flags onto the provider schema, refusing missing or

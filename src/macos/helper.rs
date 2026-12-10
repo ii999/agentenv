@@ -17,6 +17,10 @@ pub fn main() -> i32 {
         println!("{}", protocol::IDENTITY);
         return 0;
     }
+    if arguments == ["--revision"] {
+        println!("{}", protocol::REVISION);
+        return 0;
+    }
     if arguments != ["--serve"] {
         eprintln!(
             "This helper is started by agentenv; run 'agentenv keychain status' for diagnostics."
@@ -105,6 +109,9 @@ fn operate(request: RequestFrame) -> Result<ReplyFrame, KeychainFailure> {
         },
         Request::Unlock => Reply::Unlocked {
             report: native::unlock(&mut keychain)?,
+        },
+        Request::Delete { service, account } => Reply::Deleted {
+            found: native::delete(&mut keychain, &service, &account)?,
         },
         #[cfg(all(feature = "test-support", debug_assertions))]
         Request::DeleteFixture { service, account } => {

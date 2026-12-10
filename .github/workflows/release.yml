@@ -110,7 +110,12 @@ jobs:
           expect agentenv-sudo-helper --identity "agentenv-sudo-helper ${sudo_protocol} ${RELEASE_VERSION}"
           expect agentenv-ssh-askpass --identity "agentenv-ssh-askpass ${askpass_protocol} ${RELEASE_VERSION}"
           case "$RELEASE_TARGET" in
-            *apple*) expect agentenv-keychain-helper --identity "agentenv-keychain-helper 1" ;;
+            *apple*)
+              expect agentenv-keychain-helper --identity "agentenv-keychain-helper 1"
+              keychain_revision=$(sed -n 's/^pub const REVISION: u32 = \([0-9][0-9]*\);$/\1/p' src/macos/protocol.rs)
+              [ -n "$keychain_revision" ] \
+                || { echo "cannot read the credential helper revision from the source" >&2; exit 1; }
+              expect agentenv-keychain-helper --revision "$keychain_revision" ;;
           esac
           case "$RELEASE_TARGET" in *linux*) ;; *) exit 0 ;; esac
           for bin in agentenv agentenv-sudo-helper agentenv-ssh-askpass; do

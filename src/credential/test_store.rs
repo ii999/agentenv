@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::env_value;
-use crate::credential::{CapturedSecret, Secret};
+use crate::credential::{CapturedSecret, Secret, StoredDeletion};
 use crate::error::AppError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,7 +71,23 @@ impl TestStore {
                 value: value.as_bytes().to_vec(),
             });
         }
-        let contents = serde_json::to_vec(&records).map_err(|error| {
+        self.save(&records)
+    }
+
+    pub(crate) fn delete(&self, service: &str, account: &str) -> Result<StoredDeletion, AppError> {
+        pause_at_delete_barrier();
+        let mut records = self.load()?;
+        let before = records.len();
+        records.retain(|record| record.service != service || record.account != account);
+        if records.len() == before {
+            return Ok(StoredDeletion::Absent);
+        }
+        self.save(&records)?;
+        Ok(StoredDeletion::Deleted)
+    }
+
+    fn save(&self, records: &[Record]) -> Result<(), AppError> {
+        let contents = serde_json::to_vec(records).map_err(|error| {
             AppError::Credential(format!(
                 "cannot encode test keychain store '{}': {error}; choose a writable test-store path",
                 self.path.display()
@@ -94,6 +110,21 @@ impl TestStore {
                 self.path.display()
             ))),
         }
+    }
+}
+
+/// With `AGENTENV_TEST_KEYCHAIN_DELETE_BARRIER` naming a directory, a delete
+/// creates `paused` there and waits up to 30 seconds for `resume`, so a test
+/// can run a competing command while the removal sits at the provider call.
+fn pause_at_delete_barrier() {
+    let Some(directory) = std::env::var_os("AGENTENV_TEST_KEYCHAIN_DELETE_BARRIER") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    let _ = fs::write(directory.join("paused"), b"");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !directory.join("resume").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

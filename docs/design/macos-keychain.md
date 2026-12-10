@@ -104,6 +104,42 @@ update. Helper compatibility changes require an explicit upgrade decision;
 maintainers must not preserve an implementation that a security fix requires
 replacing.
 
+### Protocol and operation revisions
+
+The receipt's `protocol` value covers the frame format and the receipt
+itself. Every credential operation refuses a helper whose receipt records a
+different protocol, so raising it forces `--replace-helper` on every
+installation. Additive operations therefore stay within protocol 1 and raise
+the helper's operation revision instead (`REVISION` in `src/macos/protocol.rs`).
+The `--identity` line stays `agentenv-keychain-helper 1` for every revision,
+because released updaters compare a downloaded helper's identity byte for byte
+before preparing a bundle. Helpers from revision 2 on print their revision for
+`--revision`. A revision 1 helper refuses that argument with exit status 1 and
+no standard output, which the client reads as revision 1.
+
+Revision 2 adds a `delete` request. It locates the generic password item
+without reading its secret, deletes it, and reports whether an item existed.
+Before sending a request that needs a newer revision, the client runs the
+verified installed helper's `--revision` while holding the shared
+installation lock. A lower revision fails with the `helper-outdated` reason
+and the request is never sent, because an older helper rejects an unknown
+request by closing the channel without a structured reply, which the client
+could not tell apart from a transport failure. Reads and stores never probe
+the revision, so a preserved revision 1 helper keeps working after an update.
+`agentenv keychain status` and `setup` report the installed revision. A
+deletion whose reply is lost is reported as unconfirmed, and an item that is
+already absent is not an error.
+
+`credential remove --delete-stored` writes the config file without the
+definition before it asks the helper to delete the item, so no failure leaves
+a definition whose item is gone. A deletion the helper refuses restores the
+previous config file, provided the file still holds exactly what the removal
+wrote. An unconfirmed deletion keeps the definition removed, because the item
+may already be gone. The removal holds the config write lock from loading the
+file until the deletion has an outcome, including while the helper waits for
+the system unlock window, so no other agentenv command can add a definition
+that reads the item being deleted.
+
 Switching an existing credential from direct CLI access to the helper can
 require a one-time item authorization. A genuine helper executable update
 can require authorization again. A local signature is not an Apple Developer

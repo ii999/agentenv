@@ -306,6 +306,48 @@ fn validate_selectors(
     Ok(())
 }
 
+/// Deletes one generic password item without reading its secret. Returns
+/// `false` when no item matches.
+pub(crate) fn delete(
+    keychain: &mut SecKeychain,
+    service: &str,
+    account: &str,
+) -> Result<bool, KeychainFailure> {
+    validate_selectors(service, account, KeychainOperation::Delete)?;
+    with_unlock(keychain, KeychainOperation::Delete, |keychain| {
+        let mut raw_item = ptr::null_mut();
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                keychain.as_CFTypeRef(),
+                service.len() as u32,
+                service.as_ptr().cast(),
+                account.len() as u32,
+                account.as_ptr().cast(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut raw_item,
+            )
+        };
+        match status {
+            0 => {
+                let item = unsafe { SecKeychainItem::wrap_under_create_rule(raw_item) };
+                let code = unsafe {
+                    security_framework_sys::keychain_item::SecKeychainItemDelete(
+                        item.as_concrete_TypeRef(),
+                    )
+                };
+                if code == 0 {
+                    Ok(true)
+                } else {
+                    Err(Error::from_code(code))
+                }
+            }
+            ERR_NO_ENTRY => Ok(false),
+            other => Err(Error::from_code(other)),
+        }
+    })
+}
+
 #[cfg(all(feature = "test-support", debug_assertions))]
 pub(crate) fn delete_fixture(
     keychain: &mut SecKeychain,

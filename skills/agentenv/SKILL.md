@@ -193,7 +193,18 @@ agentenv credential add <name> --description "<text>" --provider keychain \
 agentenv credential add <name> --description "<text>" --provider command \
     --argv <arg> [--argv <arg> ...] --inject-as <ENV>
 agentenv credential set <name> --input dialog --json  # open local entry; wait for its result
+agentenv credential remove <name>        # remove an unreferenced definition; keeps the stored value
+agentenv credential remove <name> --delete-stored --yes  # also delete the keychain value (irreversible)
 ```
+
+Remove a definition only when the user asks. `credential remove` refuses
+while entries reference the credential and lists those paths; remove the
+references only if the user wants them gone too. `--delete-stored` permanently
+deletes the keychain value: pass `--yes` only after the user explicitly
+confirms deleting that stored value in this conversation. On macOS an older
+credential helper refuses deletion and points to
+`agentenv keychain setup --replace-helper`; that replacement can make macOS ask
+to authorize existing items again, so ask the user before running it.
 
 Order for a new credential: `credential add` the definition, store the value
 with `credential set` for the `keychain` provider, and reference it from an
