@@ -313,6 +313,18 @@ fn inspect(
         {
             return Err(fail(Reason::TargetChanged));
         }
+        // After preparation, a different control is a change of target
+        // even if the new control would never have been eligible for input.
+        if let Some((old, old_focus)) = prepared.as_ref() {
+            if *old_focus != before
+                || !automation
+                    .CompareElements(old, &element)
+                    .map_err(|_| fail(Reason::TargetChanged))?
+                    .as_bool()
+            {
+                return Err(fail(Reason::TargetChanged));
+            }
+        }
         if element
             .CurrentControlType()
             .map_err(|_| fail(Reason::Permission))?
@@ -345,16 +357,6 @@ fn inspect(
             .as_bool()
         {
             return Err(fail(Reason::TargetReadonly));
-        }
-        if let Some((old, old_focus)) = prepared.as_ref() {
-            if *old_focus != before
-                || !automation
-                    .CompareElements(old, &element)
-                    .map_err(|_| fail(Reason::TargetChanged))?
-                    .as_bool()
-            {
-                return Err(fail(Reason::TargetChanged));
-            }
         }
         if focus(pid)? != before {
             return Err(fail(Reason::TargetChanged));
