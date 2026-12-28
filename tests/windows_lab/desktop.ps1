@@ -100,7 +100,12 @@ function Run-Fill([Windows.Forms.Control]$Control, [int]$Expected, [bool]$Change
         $stdout = $out.GetAwaiter().GetResult()
         $stderr = $err.GetAwaiter().GetResult()
         if ($stdout.Contains($synthetic) -or $stderr.Contains($synthetic)) { throw 'Synthetic value leaked into CLI output' }
-        if ($process.ExitCode -ne $Expected) { throw "Expected exit $Expected; got $($process.ExitCode): $stderr" }
+        if ($process.ExitCode -ne $Expected) {
+            $focus = if ($first.Focused) { 'password' } elseif ($second.Focused) { 'username' } elseif ($button.Focused) { 'button' } else { 'other' }
+            $userMatched = $second.Text -ceq 'lab-user'
+            $passwordEmpty = $first.TextLength -eq 0
+            throw "Expected exit $Expected but got $($process.ExitCode) (login=$Login, focus=$focus, username matched=$userMatched, password empty=$passwordEmpty). $stderr"
+        }
         if ($Expected -eq 0) {
             $result = $stdout | ConvertFrom-Json
             if ($result.backend -ne 'desktop' -or $result.effect -ne 'input-sent') { throw 'Incorrect delivery result' }
