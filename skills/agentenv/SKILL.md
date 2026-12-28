@@ -34,9 +34,8 @@ reading the config file directly.
   environment — `env`, `printenv`, `set`, `sh -c 'echo $VAR'`, or writing
   the environment to a file are all violations.
 - Never write a secret value into the config file. `set` is for ordinary
-  values; `credential add` writes a definition only; `credential set` is
-  the single path that stores a value, and it stores it in the platform
-  credential store, not the file.
+  values; `credential add` writes a definition only; `credential set`, `rotate`, and
+  migration to keychain store values in the platform credential store.
 - Do not guess an unrelated field name, silently switch profiles, or
   substitute another credential when expected configuration is absent, and
   never leave a required step unexecuted only to report at the end of the task
@@ -83,6 +82,7 @@ Work top-down; skip steps you have already done in this session.
 5. `agentenv find <needle> --json` — search entry names, field names,
    descriptions, and string values when you do not know where something
    lives. Add `--all-profiles` to search every profile.
+6. When a tool documents environment names, use `agentenv find --provides OPENAI_API_KEY --provides OPENAI_BASE_URL --json` to find entries that supply all of them. Review a match before selecting it.
 
 Paths are dot-separated field segments within the selected profile, for
 example `llm.model`. Quote a segment containing punctuation or spaces:
@@ -111,15 +111,30 @@ notice.
 
 Use `--no-project`, or a non-empty `AGENTENV_NO_PROJECT`, to bypass discovery
 for a command outside the `project` group. The bypass never applies to
-`project status`, `project allow`, or `project revoke`, which always discover
+`project status`, `project setup`, `project allow`, or `project revoke`, which always discover
 the nearest file.
 
 `project status --json` deliberately writes its report to stdout with exit
 status `5` for an unavailable, invalid, or untrusted project state and with
-exit status `6` when requirements are unsatisfied or cannot be checked. This
-is the exception to the usual empty-stdout-on-failing-JSON rule. Exit `2`
+exit status `6` when requirements are unsatisfied or cannot be checked. Exit `2`
 covers configuration errors, including project-file validation errors, and
 leaves stdout empty for this command.
+
+Use `agentenv doctor --with ENTRY --json` to check a run selection, or
+`doctor --project --json` for declared requirements. These are shallow
+checks. Add `--resolve` only for providers the task needs. This can execute
+commands and request access to the platform store. Read the report even when
+a diagnostic exits nonzero.
+
+When setting up a project, `project init --profile work --require llm.model`
+creates a selection-only file without granting approval. Review it before
+approval. For a trusted project, `project setup --json` reports missing
+fields and local candidates. Never silently copy a different profile.
+After confirming the source or missing ordinary values, use
+`--from ENTRY=PROFILE.ENTRY`, `--set PATH=VALUE`, `--set-json PATH=JSON`, or
+`--bind PATH=NAME`. The last option references an existing credential by name.
+Setup fills gaps only. Read `applied` and recheck any remaining requirements
+on exit 6 before attempting another write.
 
 ## Running a command that needs credentials
 
@@ -134,11 +149,19 @@ agentenv run --with llm --with kubernetes -- deploy-tool sync
 Each `--with` entry contributes its credential references and its `inject`
 table (which maps environment names to ordinary fields of that entry). A
 credential injects under its `inject_as` name unless the reference carries
-a `?as=<ENV>` override. To learn which environment names a target will
-receive, read `inject_as` from `agentenv credential list --json` and the
-`inject` table and `reference` members from `agentenv show <entry> --json`.
+a `?as=<ENV>` override. Use `agentenv run --with ENTRY --plan --json`
+before an unfamiliar launch. Check the selected profile, actual targets,
+overrides, conflicts, and warnings. A valid plan does not establish that the
+credentials are available. It never resolves a provider or runs a target.
 
-The target's stdin/stdout/stderr pass through unchanged and its exit
+Use `run --pure --session NAME -- PROGRAM` for one launch using an existing
+environment credential without editing an entry. For a command documented to
+accept a password on stdin, use `run --pure --stdin-from NAME -- PROGRAM`.
+This closes the pipe after the issued bytes. Add `--stdin-newline` only for
+a consumer that needs a trailing LF. Use `--min-ttl 30m` on `run` if a task
+requires known remaining validity.
+
+Except for explicit stdin delivery, the target's streams pass through unchanged and its exit
 status is returned. Conflicting injections (two sources targeting one
 environment name) abort with exit code 4 before anything resolves or
 launches.
@@ -185,7 +208,10 @@ reference it.
 
 ```bash
 agentenv credential list --json          # definitions + shallow status; resolves nothing
-agentenv credential check <name>         # resolves one credential; reports availability only
+agentenv credential check <name> --json  # resolve one credential and read status or failure reason
+agentenv credential refs <name> --json   # profile references and shared keychain definitions
+agentenv credential list --expiring 7d --json
+agentenv credential check <name> --min-ttl 30m --json
 agentenv credential add <name> --description "<text>" --provider env \
     --env-var <NAME> --inject-as <ENV>
 agentenv credential add <name> --description "<text>" --provider keychain \
@@ -196,6 +222,27 @@ agentenv credential set <name> --input dialog --json  # open local entry; wait f
 agentenv credential remove <name>        # remove an unreferenced definition; keeps the stored value
 agentenv credential remove <name> --delete-stored --yes  # also delete the keychain value (irreversible)
 ```
+
+Check `credential refs` before changes. `credential list --unused` means no
+profile references were found. A credential can still be used directly.
+For a requested rename, `credential rename OLD NEW` also updates recognized
+references. `credential migrate NAME --to keychain` retains the original
+source and copies the currently issued value. On macOS, migration requires
+credential helper revision 3 or later. Check `agentenv keychain status --json`
+and obtain permission before replacing an installed helper, as macOS may
+request authorization for existing items again. `credential rotate NAME --input
+dialog --json` stores a replacement supplied by the user. It cannot renew
+a remote service token. Do not use `--shared` without authorization to change
+the shared item. Follow the same local input rules as for `credential set`.
+
+Use `--usage fill` for a login-only password or `--usage stdin` for stdin-only
+delivery. Neither needs `--inject-as`. Use `--allow-origin`, `--allow-bundle-id`
+or `--allow-executable` for agreed destinations. Updating any of these replaces
+the complete destination list. Never widen an existing policy to work around
+a denied target. A configured cutoff (`--ttl` or `--expires-at`) can further
+limit a command provider that returns a fresh JSON lease (`--output json`).
+On expiry, obtain renewal from the intended source. Never extend a cutoff
+or remove restrictions without authorization.
 
 Remove a definition only when the user asks. `credential remove` refuses
 while entries reference the credential and lists those paths; remove the
@@ -298,6 +345,23 @@ services:
 `${OPENAI_API_KEY}` interpolation is also supported by Compose. Do not use an
 `env_file:` containing secrets; it persists credentials in a file.
 
+## Saved logins and shared browser sessions
+
+When a matching `kind = "login"` entry exists, verify the intended destination
+using the existing browser or desktop tool. Use `credential fill --with ENTRY`
+with the appropriate backend. The login supplies the URL or application
+identity and field names. A two-field replacement reports `fields-filled`.
+Exit 11 can mean that only the username was changed. Do not submit or retry
+when delivery is uncertain.
+
+If the browser host supplies a shared Playwright `browser.bind()` endpoint,
+check `credential fill --capabilities --json` and use `--backend playwright
+--browser chromium|firefox|webkit --endpoint URL` with the correct family.
+The CLI needs Node.js 24+ and a matching trusted `playwright-core` package
+from the user config directory or `AGENTENV_PLAYWRIGHT_CORE`. Use the
+same page and field selection rules as CDP. Never substitute a new browser
+or a package from an untrusted checkout. Turn off recording before filling.
+
 ## Filling a credential into a browser field
 
 Use `credential fill` when a page you are driving needs a stored credential
@@ -330,7 +394,7 @@ Steps:
    previous content was replaced and the page received normal input events.
    Continue with your own tool to submit.
 
-Only credentials that permit `environment` usage can be filled; the value
+Credentials must permit `fill` or `environment` usage. The value
 must be a single line of at most 8,192 bytes without control, line-separator,
 or bidirectional-control characters (`value-unsupported` otherwise). A
 command provider runs without a terminal and its one trailing newline is
@@ -368,6 +432,7 @@ agentenv credential fill <name> --backend desktop --expect-bundle-id <bundle id>
 Steps:
 
 1. If `--capabilities` reports `desktop` as unavailable, read its detail.
+   If the screen is locked, ask the user to unlock the session locally.
    When it names a sandbox, your shell runs in a command sandbox (as Codex's
    does by default): run every agentenv desktop command with your host's
    escalated permission, and check `--capabilities` again that way. Otherwise
@@ -423,7 +488,7 @@ authentication credential.
 | 3 | Unknown profile, entry, field path, or credential definition | Re-check with `list`/`find`; if it is a credential (and entry) directly required by the task, create it with `credential add` / `set` and open `credential set <name> --input dialog --json`, otherwise ask the user for confirmation and create the missing configuration before continuing |
 | 4 | Credential resolution failure or injection conflict | If a `keychain` credential has no stored value, tell the user you are opening the credential window, run `credential set <name> --input dialog --json`, and continue once stored; otherwise run `credential check <name>` and report without substituting |
 | 5 | Project trust-state failure | Run `agentenv project status`; use `allow` or `revoke` as indicated |
-| 6 | Project requirements unsatisfied or uncheckable (`project status` only) | Read the status report and repair the reported requirement or profile selection |
+| 6 | Project requirements unsatisfied or unchecked during status, setup or diagnostics | Read the status report and repair the reported requirement or profile selection |
 | 7 | `update` failed, or replaced the binary but left an agent skill unrefreshed | Relay the diagnostic; rerun `agentenv update --force` once the cause is fixed |
 | 8 | `credential fill` failed before anything was changed (`credential-fill: <reason>:`) | Fix what the reason names: the endpoint, page URL, frame chain, selector, an open DevTools window, the desktop application, element label, role, or window title, the Accessibility permission, or the credential's value; a `cancelled` or `timeout` reason may simply be retried |
 | 9 | Owned sudo execution, protocol, or helper failure | Relay the diagnostic; repair the named prerequisite before retrying |

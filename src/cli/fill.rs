@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use agentenv::config::{Config, CredentialDef};
+use agentenv::config::login::{Destination, Username};
+use agentenv::config::{Config, CredentialDef, Profile};
 use agentenv::error::AppError;
 use agentenv::fill::cdp::CdpBackend;
 use agentenv::fill::{self, Backend, BrowserTarget, FillError, Outcome, PageMatch, Reason};
@@ -18,8 +19,15 @@ use super::Output;
 
 #[derive(Debug, Args)]
 pub struct CredentialFillArgs {
-    /// Credential to fill. Omitted only with --capabilities.
+    /// Credential to fill into a single field.
     pub name: Option<String>,
+    /// Use a saved login in the selected profile, without submitting.
+    #[arg(long, conflicts_with = "name", value_name = "ENTRY")]
+    pub with: Option<String>,
+    #[arg(skip)]
+    username: Option<Username>,
+    #[arg(skip)]
+    windows_login: Option<(String, String)>,
     /// Report compiled backends and runtime availability; resolves nothing.
     #[arg(long)]
     pub capabilities: bool,
@@ -133,7 +141,8 @@ pub enum BrowserFamilyArg {
 
 pub(super) fn execute(
     config: &Config,
-    args: CredentialFillArgs,
+    profile: Option<&Profile>,
+    mut args: CredentialFillArgs,
     json: bool,
 ) -> Result<Output, AppError> {
     startup_cancellation()?;
@@ -149,9 +158,13 @@ pub(super) fn execute(
         reject_mode_arguments(&args, "--setup")?;
         return setup(json);
     }
+    if let Some(profile) = profile {
+        apply_login(&mut args, profile)?;
+    }
     let Some(name) = args.name.as_deref() else {
         return Err(AppError::Usage(
-            "credential fill requires a credential name, or --capabilities".to_owned(),
+            "credential fill requires a credential name, --with <LOGIN> or --capabilities"
+                .to_owned(),
         ));
     };
     let Some(kind) = args.backend else {
@@ -187,6 +200,7 @@ pub(super) fn execute(
     let outcome = run_selected(kind, &args, definition, &executable, timeout)?;
     let effect = match outcome.effect {
         fill::Effect::FieldFilled => "field-filled",
+        fill::Effect::FieldsFilled => "fields-filled",
         fill::Effect::InputSent => "input-sent",
     };
     let stdout = if json {
@@ -200,6 +214,64 @@ pub(super) fn execute(
         )
     };
     Ok(Output::success(stdout, String::new()))
+}
+
+fn apply_login(args: &mut CredentialFillArgs, profile: &Profile) -> Result<(), AppError> {
+    let entry = agentenv::path::single_entry_name(args.with.as_deref().expect("selected login"))?;
+    let login = profile.logins.get(&entry).ok_or_else(|| {
+        AppError::NotFound(format!(
+            "'{entry}' is not a saved login in profile '{}'. Check its kind with 'agentenv show'",
+            profile.name
+        ))
+    })?;
+    if args.page_url.is_some()
+        || args.selector.is_some()
+        || !args.frame_selectors.is_empty()
+        || args.expect_bundle_id.is_some()
+        || args.window_title.is_some()
+        || args.element_label.is_some()
+        || args.element_role.is_some()
+    {
+        return Err(AppError::Usage(
+            "--with supplies the destination and fields. Remove the conflicting target options"
+                .into(),
+        ));
+    }
+    args.name = Some(login.password.clone());
+    args.username = login.username.clone();
+    match &login.destination {
+        Destination::Browser { url, frames } => {
+            args.backend.get_or_insert(FillBackendKind::Cdp);
+            args.page_url = Some(url.clone());
+            args.frame_selectors = frames.clone();
+            args.selector = Some(login.password_field.clone());
+        }
+        Destination::Mac {
+            bundle_id,
+            window_title,
+        } => {
+            if !cfg!(target_os = "macos") || args.expect_pid.is_some() {
+                return Err(AppError::Usage(
+                    "a macOS login selects its application by bundle ID on macOS".into(),
+                ));
+            }
+            args.backend.get_or_insert(FillBackendKind::Desktop);
+            args.expect_bundle_id = Some(bundle_id.clone());
+            args.window_title = window_title.clone();
+            args.element_label = Some(login.password_field.clone());
+            args.element_role = Some(ElementRoleArg::SecureTextField);
+        }
+        Destination::Windows { executable } => {
+            if !cfg!(windows) || args.backend.is_some_and(|b| b != FillBackendKind::Desktop) {
+                return Err(AppError::Usage(
+                    "a Windows login needs the desktop backend on Windows".into(),
+                ));
+            }
+            args.backend = Some(FillBackendKind::Desktop);
+            args.windows_login = Some((executable.clone(), login.password_field.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Fails with `cancelled` (exit 8) when the startup latch recorded a signal.
@@ -235,25 +307,32 @@ fn run_selected(
         }
         #[cfg(windows)]
         FillBackendKind::Desktop => {
-            let mut backend = fill::desktop::DesktopBackend::new(args.expect_pid.expect("validated PID"));
+            let mut backend =
+                fill::desktop::DesktopBackend::new(args.expect_pid.expect("validated PID"))
+                    .with_login(args.windows_login.clone(), args.username.clone());
             run_backend(&mut backend, definition, executable, timeout)
         }
         #[cfg(target_os = "macos")]
         FillBackendKind::Desktop => {
-            let mut backend = fill::macos_desktop::DesktopBackend::new(desktop_target(args));
+            let mut backend = fill::macos_desktop::DesktopBackend::new(desktop_target(args))
+                .with_username(args.username.clone());
             run_backend(&mut backend, definition, executable, timeout)
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        FillBackendKind::Desktop => Err(FillError::new(Reason::BackendUnavailable,
-            "the desktop backend is not available in this build").into()),
-        FillBackendKind::Playwright => Err(FillError::new(
+        FillBackendKind::Desktop => Err(FillError::new(
             Reason::BackendUnavailable,
-            format!(
-                "the {} backend is not available in this build; run 'agentenv credential fill --capabilities' to see what is",
-                kind.token()
-            ),
+            "the desktop backend is not available in this build",
         )
         .into()),
+        FillBackendKind::Playwright => {
+            let family = match args.browser.expect("validated browser family") {
+                BrowserFamilyArg::Chromium => "chromium",
+                BrowserFamilyArg::Firefox => "firefox",
+                BrowserFamilyArg::Webkit => "webkit",
+            };
+            let mut backend = fill::playwright::Playwright::new(browser_target(args)?, family);
+            run_backend(&mut backend, definition, executable, timeout)
+        }
         #[cfg(all(feature = "test-support", debug_assertions))]
         FillBackendKind::Test => {
             let mut backend =
@@ -366,6 +445,7 @@ pub(super) fn browser_target(args: &CredentialFillArgs) -> Result<BrowserTarget,
         context_index: args.context_index,
         frame_selectors: args.frame_selectors.clone(),
         selector: required(&args.selector, "--selector")?,
+        username: args.username.clone(),
     })
 }
 
@@ -467,6 +547,7 @@ fn forbid_desktop(
 /// `--capabilities` and `--setup` resolve nothing and take no destination.
 fn reject_mode_arguments(args: &CredentialFillArgs, mode: &str) -> Result<(), AppError> {
     if args.name.is_some()
+        || args.with.is_some()
         || args.backend.is_some()
         || args.endpoint.is_some()
         || args.page_url.is_some()
@@ -568,10 +649,14 @@ fn capability_report(json: bool) -> Result<Output, AppError> {
         fill::macos_desktop::access_state()
     };
     #[cfg(target_os = "macos")]
+    let locked = !refused && fill::macos_desktop::screen_locked();
+    #[cfg(target_os = "macos")]
     let desktop = (
         true,
-        access.accessibility,
-        if refused && access.sandboxed {
+        access.accessibility && !locked,
+        if locked {
+            "the screen is locked. Unlock the macOS session before filling"
+        } else if refused && access.sandboxed {
             "unavailable inside a sandbox (such as a coding agent's command sandbox); run agentenv outside the sandbox"
         } else if refused {
             "unavailable: macOS kept attributing agentenv to the application that launched it; run agentenv from another launcher, such as Terminal"
@@ -593,6 +678,7 @@ fn capability_report(json: bool) -> Result<Output, AppError> {
     );
     #[cfg(not(any(windows, target_os = "macos")))]
     let desktop = (false, false, "not included in this build");
+    let (playwright, detail) = fill::playwright::capability();
     let backends = [
         (
             "cdp",
@@ -600,7 +686,7 @@ fn capability_report(json: bool) -> Result<Output, AppError> {
             true,
             "attaches to a Chromium-family browser through a loopback remote debugging port",
         ),
-        ("playwright", false, false, "not included in this build"),
+        ("playwright", true, playwright, detail),
         ("desktop", desktop.0, desktop.1, desktop.2),
     ];
     if json {

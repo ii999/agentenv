@@ -21,6 +21,7 @@ fn definition(args: &[&str], usage: CredentialUsage) -> CredentialDef {
         description: "Disposable test value".into(),
         provider: Provider::Command { argv },
         inject_as: None,
+        policy: Default::default(),
         usages: vec![usage],
     }
 }
@@ -298,6 +299,7 @@ async fn native_credential_manager_is_read_from_the_isolated_resolver() {
             account: "fixture".into(),
         },
         inject_as: None,
+        policy: Default::default(),
         usages: vec![CredentialUsage::Environment],
     };
     let secret = resolve_detailed(

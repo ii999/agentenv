@@ -11,6 +11,7 @@ mod windows;
 use std::io;
 use std::time::Duration;
 
+use super::SavePolicy;
 use agentenv::config::CredentialDef;
 use agentenv::credential::provider_for;
 use agentenv::error::AppError;
@@ -42,7 +43,10 @@ enum Outcome {
     Cancelled(i32),
 }
 
-pub(super) fn edit_and_store(credential: &CredentialDef) -> Result<Output, AppError> {
+pub(super) fn edit_and_store(
+    credential: &CredentialDef,
+    policy: SavePolicy,
+) -> Result<Output, AppError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -56,7 +60,7 @@ pub(super) fn edit_and_store(credential: &CredentialDef) -> Result<Output, AppEr
     })?;
 
     let mut terminal = Terminal::open().map_err(terminal_error)?;
-    let result = run(&mut terminal, credential, &cancellation);
+    let result = run(&mut terminal, credential, policy, &cancellation);
     let cleanup = terminal.restore();
     let outcome = match result {
         Ok(outcome) => outcome,
@@ -95,13 +99,14 @@ pub(super) fn edit_and_store(credential: &CredentialDef) -> Result<Output, AppEr
 
 fn terminal_error(error: io::Error) -> AppError {
     AppError::Usage(format!(
-        "could not open the credential editor: {error}; run 'agentenv credential set <name>' in an interactive terminal"
+        "could not open the credential editor: {error}. Retry this command in an interactive terminal"
     ))
 }
 
 fn run(
     terminal: &mut Terminal,
     credential: &CredentialDef,
+    policy: SavePolicy,
     cancellation: &agentenv::cancel::Cancellation,
 ) -> io::Result<Outcome> {
     let mut editor = Editor::new();
@@ -137,9 +142,9 @@ fn run(
                     KeyCode::Char('c') if shortcut => return Ok(Outcome::Cancelled(2)),
                     KeyCode::Char('s') if shortcut => {
                         editor.revealed = false;
-                        match editor.secret() {
+                        match policy.validate(editor.secret()) {
                             Err(error) => {
-                                feedback = format!("Cannot save: {error}. Edit the value and press Ctrl+S to retry.");
+                                feedback = format!("Cannot save: {error}.");
                             }
                             Ok(secret) => {
                                 terminal.render(

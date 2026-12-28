@@ -14,7 +14,10 @@
 //! and no user-supplied value is echoed; paths, credential names, and
 //! `credential://` reference strings may appear.
 
+pub mod lifecycle;
+pub mod setup;
 use crate::fs_atomic::Stage;
+use lifecycle::PolicyEdit;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +28,7 @@ use super::model::{
     CredentialUsage, UsageListCheck, UsageRuleViolation,
 };
 use super::validate;
-use super::{Config, CredentialDef, Provider};
+use super::{Config, CredentialDef};
 use crate::error::{AppError, Violation};
 use crate::path::Segments;
 use crate::project::model::ProjectPin;
@@ -88,11 +91,14 @@ pub struct CredentialAddRequest {
     /// Whether the invocation selected at least one `--usage`; omitted usage
     /// retains the compact legacy definition while meaning environment-only.
     pub explicit_usages: bool,
+    pub policy: PolicyEdit,
+    pub lease: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CredentialUpdateRequest {
     pub name: String,
+    pub policy: PolicyEdit,
     pub usages: Vec<CredentialUsage>,
     pub inject_as: Option<String>,
 }
@@ -322,6 +328,15 @@ pub fn credential_add(
             definition.insert("argv", Item::Value(Value::Array(array)));
         }
     }
+    if request.lease {
+        if !matches!(request.provider, ProviderSpec::Command { .. }) {
+            return Err(AppError::Usage(
+                "--output json requires a command provider".into(),
+            ));
+        }
+        definition.insert("output", string_item("json"));
+    }
+    request.policy.apply(&mut definition);
     if request.explicit_usages {
         insert_usages(&mut definition, &request.usages);
     }
@@ -353,6 +368,16 @@ pub fn credential_update(
 ) -> Result<String, AppError> {
     let mut loaded = LoadedDocument::load(env)?;
     let definition = loaded.config.credential(&request.name).ok_or_else(|| AppError::NotFound(format!("credential '{}' is not defined; run 'agentenv credential list' to see defined credentials", request.name)))?;
+    if request.usages.is_empty() {
+        if request.inject_as.is_some() {
+            return Err(AppError::Usage(
+                "specify --usage environment when changing --inject-as".into(),
+            ));
+        }
+        request.policy.apply(loaded.definition_mut(&request.name));
+        loaded.validate_and_persist()?;
+        return Ok(format!("Credential '{}' policy updated.\n", request.name));
+    }
     let provider = match &definition.provider {
         super::Provider::Env { name } => ProviderSpec::Env { var: name.clone() },
         super::Provider::Keychain { service, account } => ProviderSpec::Keychain {
@@ -370,6 +395,7 @@ pub fn credential_update(
     let keys = ["credentials".to_owned(), request.name.clone()];
     let table = existing_table_like_mut(loaded.document.as_table_mut(), &keys)
         .expect("validated credential exists as a table");
+    request.policy.apply(table);
     table.remove("usages");
     let mut usages = toml_edit::Array::new();
     for usage in &request.usages {
@@ -514,7 +540,12 @@ pub fn prepare_credential_remove(
              credentials"
         ))
     })?;
-    let references = credential_references(&loaded.config, name);
+    let references: Vec<_> = loaded
+        .config
+        .references(&definition)
+        .into_iter()
+        .map(|item| item.path)
+        .collect();
     if !references.is_empty() {
         return Err(AppError::Usage(format!(
             "credential '{name}' is still referenced by {}; remove or replace those references, \
@@ -522,20 +553,7 @@ pub fn prepare_credential_remove(
             references.join(", ")
         )));
     }
-    let shared_store = match &definition.provider {
-        Provider::Keychain { service, account } => loaded
-            .config
-            .credentials
-            .iter()
-            .filter(|other| other.name != name)
-            .filter(|other| {
-                matches!(&other.provider, Provider::Keychain { service: s, account: a }
-                    if crate::credential::same_keychain_item((s, a), (service, account)))
-            })
-            .map(|other| other.name.clone())
-            .collect(),
-        Provider::Env { .. } | Provider::Command { .. } => Vec::new(),
-    };
+    let shared_store = loaded.config.sharing_store(&definition);
     let credentials =
         existing_table_like_mut(loaded.document.as_table_mut(), &["credentials".to_owned()])
             .expect("a defined credential lives in the credentials table");
@@ -547,28 +565,6 @@ pub fn prepare_credential_remove(
         definition,
         shared_store,
     })
-}
-
-/// Every `profiles.<profile>.<entry>.<field>` path whose value references
-/// `credential_name`, including sudo-target and SSH login references.
-fn credential_references(config: &Config, credential_name: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for profile in &config.profiles {
-        for (entry_name, value) in &profile.entries {
-            let Some(entry) = value.as_table() else {
-                continue;
-            };
-            super::validate::walk_entry_references(entry, &mut |relative_path, reference| {
-                if reference.is_ok_and(|reference| reference.name == credential_name) {
-                    paths.push(format!(
-                        "profiles.{}.{entry_name}.{relative_path}",
-                        profile.name
-                    ));
-                }
-            });
-        }
-    }
-    paths
 }
 
 /// Checks a usage selection against the credential usage rules before the
@@ -610,8 +606,9 @@ fn usage_rule_error(rule: UsageRuleViolation) -> AppError {
         UsageRuleViolation::Duplicate { usage, .. } => {
             format!("--usage {} was specified more than once", usage.token())
         }
-        UsageRuleViolation::EnvironmentCombined => {
-            "--usage environment cannot be combined with authentication usages".to_owned()
+        UsageRuleViolation::AuthenticationCombined => {
+            "--usage environment, fill and stdin cannot be combined with authentication usages"
+                .to_owned()
         }
         UsageRuleViolation::InjectAsMissing => {
             "--usage environment requires --inject-as <ENV>".to_owned()
@@ -641,7 +638,10 @@ fn reject_environment_references(config: &Config, credential_name: &str) -> Resu
             let Some(entry) = value.as_table() else {
                 continue;
             };
-            if entry.get("kind").and_then(toml::Value::as_str) == Some("sudo-target") {
+            if matches!(
+                entry.get("kind").and_then(toml::Value::as_str),
+                Some("sudo-target" | "login")
+            ) {
                 continue;
             }
             let mut found = false;
@@ -777,6 +777,18 @@ impl LoadedDocument {
     fn validate_and_persist(self) -> Result<(), AppError> {
         let text = self.validated_text()?;
         atomic_replace(&self.resolved_path, &text, self.mode)
+    }
+
+    /// Long edits may wait for another process or for user input. Detect
+    /// external changes that bypass the agentenv writer lock.
+    fn publish_if_current(&self, text: &str) -> Result<(), AppError> {
+        if read_current(&self.resolved_path)? != self.original {
+            return Err(config_error(
+                self.resolved_path.display().to_string(),
+                "the configuration changed during this operation. Review the current file before retrying".into(),
+            ));
+        }
+        atomic_replace(&self.resolved_path, text, self.mode)
     }
 
     /// Serializes the mutated document and re-validates it without writing.

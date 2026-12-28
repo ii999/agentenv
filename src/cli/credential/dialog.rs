@@ -16,6 +16,7 @@ use agentenv::error::AppError;
 use eframe::egui;
 
 use super::super::{signals::install_signal_forwarder, Output};
+use super::SavePolicy;
 use session::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ impl Failure {
 
     fn message(self) -> &'static str {
         match self {
-            Self::DesktopUnavailable => "a local graphical desktop is unavailable; run the command in a desktop session, or run 'agentenv credential set <name>' yourself at a terminal",
+            Self::DesktopUnavailable => "a local graphical desktop is unavailable. Retry in a desktop session or run the same command yourself in a terminal with --input terminal and without --json",
             #[cfg(target_os = "linux")]
             Self::KeyboardUnavailable => "the desktop keyboard libraries are unavailable; use a desktop with XKB support, or run 'agentenv credential set <name>' yourself at a terminal",
             Self::DialogFailed => "the local credential window could not complete; check desktop and graphics access, then retry, or use terminal input",
@@ -99,7 +100,7 @@ impl Completion {
     }
 }
 
-pub(super) fn edit_and_store(definition: &CredentialDef) -> Completion {
+pub(super) fn edit_and_store(definition: &CredentialDef, policy: SavePolicy) -> Completion {
     if let Err(reason) = platform::preflight() {
         return Completion::Failed(reason);
     }
@@ -118,7 +119,7 @@ pub(super) fn edit_and_store(definition: &CredentialDef) -> Completion {
     {
         return Completion::Failed(Failure::DialogFailed);
     }
-    let session = Rc::new(RefCell::new(Session::new(definition.clone())));
+    let session = Rc::new(RefCell::new(Session::new(definition.clone(), policy)));
     let window_session = session.clone();
     let viewport = egui::ViewportBuilder::default()
         .with_title("agentenv — Save credential")

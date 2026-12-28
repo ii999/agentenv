@@ -99,6 +99,10 @@ impl fmt::Display for KeychainFailure {
                 "macOS could not complete the system Keychain unlock request",
                 "make sure the desktop is unlocked, then retry 'agentenv keychain unlock'; retain the OSStatus if the system window still cannot open",
             ),
+            KeychainReason::InvalidValue if self.operation == KeychainOperation::Store => (
+                "the Keychain could not accept this input",
+                "check the service and account, then retry with a nonempty UTF-8 value without NUL bytes",
+            ),
             KeychainReason::InvalidValue => (
                 "the Keychain credential has an unsupported value",
                 "store a nonempty UTF-8 value without NUL bytes using 'agentenv credential set'",
@@ -118,6 +122,10 @@ impl fmt::Display for KeychainFailure {
             KeychainReason::DeleteUnconfirmed => (
                 "the macOS credential helper did not confirm the deletion; the value may have been deleted",
                 "the definition stays removed; check the item in Keychain Access and delete it there if it remains",
+            ),
+            KeychainReason::HelperOutdated if self.operation == KeychainOperation::Store => (
+                "the installed macOS credential helper predates create-only migration",
+                "migration needs helper revision 3 or later. Run 'agentenv keychain setup --replace-helper' to upgrade. macOS may ask to authorize existing credentials again",
             ),
             KeychainReason::HelperOutdated => (
                 "the installed macOS credential helper predates credential deletion",

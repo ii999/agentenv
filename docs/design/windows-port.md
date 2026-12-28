@@ -26,8 +26,12 @@ existing matching Unix remote helper. Keep `agentenv.exe` and the matching
   stdout. Explicit response-consumption acknowledgements precede pipe closure.
 * Filling: CDP keeps its existing targeting and mutation semantics. Windows
   desktop filling validates foreground PID, focus identity and a writable UIA
-  Edit control. A dedicated MTA worker queries metadata only and never receives
-  a credential. After revalidation, the operation performs a single Unicode
+  Edit control. For saved logins, a dedicated MTA worker checks the password
+  field name or automation ID and its password flag, then sets the optional
+  ordinary username through the Value pattern. It never receives the password.
+  A saved executable and configured allowlist are checked against the canonical
+  path of the running process with its process handle retained. After
+  revalidation, the operation performs a single Unicode
   `SendInput` batch itself; no detached worker can type after cancellation.
   Buffers holding UTF-16 input events are zeroized on drop.
 

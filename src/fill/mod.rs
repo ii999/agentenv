@@ -20,6 +20,7 @@ mod delivery;
 pub mod desktop;
 #[cfg(target_os = "macos")]
 pub mod macos_desktop;
+pub mod playwright;
 #[cfg(all(feature = "test-support", debug_assertions))]
 pub mod test_backend;
 
@@ -31,9 +32,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::config::{CredentialDef, CredentialUsage, Provider};
+use crate::config::{login::Username, CredentialDef, CredentialUsage, FillPolicy, Provider};
 use crate::credential::resolver::{self, ResolutionStage, ResolveError};
-use crate::credential::{provider_for, Secret, FILL_VALUE_LIMIT};
+use crate::credential::{Secret, FILL_VALUE_LIMIT};
 use crate::error::{AppError, Violation};
 
 /// Default whole-operation budget. Leaves room for a keychain authorization
@@ -72,7 +73,7 @@ impl Deadline {
 /// Fixed failure classification. Codes are stable and documented; messages
 /// are constructed, never derived from transport or provider text that could
 /// carry a value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     BackendUnavailable,
@@ -185,6 +186,8 @@ pub enum Effect {
     /// The destination's content was replaced through an API that reports
     /// success.
     FieldFilled,
+    /// A saved username and password were delivered without submitting.
+    FieldsFilled,
     /// Input events were delivered to a focused control.
     InputSent,
 }
@@ -216,6 +219,7 @@ pub struct BrowserTarget {
     pub context_index: Option<usize>,
     pub frame_selectors: Vec<String>,
     pub selector: String,
+    pub username: Option<Username>,
 }
 
 /// How a desktop destination process is named.
@@ -272,9 +276,10 @@ impl DesktopTarget {
 ///
 /// `prepare` runs before any credential exists and must fail on every
 /// condition it can detect. `deliver` revalidates the prepared target and
-/// mutates it at most once; the value is available only from
+/// sends the credential at most once. A saved username may be set first.
+/// The credential value is available only from
 /// [`Delivery::begin_mutation`], called immediately before the single
-/// value-bearing send, which reports expiry without mutation. Any error the
+/// first write, which reports expiry without mutation. Any error the
 /// backend returns after that call is reported as uncertain whether or not
 /// it says so. Both futures must be cancel-safe: dropping them
 /// stops every further send, so no detached task may carry a value-bearing
@@ -282,6 +287,10 @@ impl DesktopTarget {
 /// touching the destination; the coordinator calls it after the operation
 /// future has been dropped.
 pub trait Backend {
+    /// A restricted definition must be understood by the selected transport.
+    fn restrict(&mut self, _policy: &FillPolicy) -> Result<(), FillError> {
+        Err(destination_denied())
+    }
     fn name(&self) -> &'static str;
     fn prepare(
         &mut self,
@@ -294,17 +303,24 @@ pub trait Backend {
     fn release(&mut self, grace: &Deadline) -> impl Future<Output = Result<(), FillError>> + Send;
 }
 
+pub(crate) fn destination_denied() -> FillError {
+    FillError::new(
+        Reason::Permission,
+        "this destination is outside the credential's fill policy",
+    )
+}
+
 /// Rejects a definition that may not be filled. Authentication credentials
 /// never reach a fill destination; this is a configuration error, reported
 /// before any resolution.
 pub fn check_fillable(definition: &CredentialDef) -> Result<(), AppError> {
-    if definition.permits(CredentialUsage::Environment) {
+    if definition.permits(CredentialUsage::Fill) {
         return Ok(());
     }
     Err(AppError::Config(vec![Violation {
         path: format!("credentials.{}.usages", definition.name),
         message: format!(
-            "credential '{}' permits only authentication use ({}) and cannot be filled; use a credential with environment usage",
+            "credential '{}' cannot be filled with its current usages ({}); use a credential with fill or environment usage",
             definition.name,
             definition
                 .usages
@@ -332,6 +348,11 @@ pub async fn run<B: Backend>(
     cancel: impl Future<Output = ()>,
 ) -> Result<Outcome, AppError> {
     check_fillable(definition)?;
+    if let Some(policy) = &definition.policy.fill {
+        backend.restrict(policy)?;
+    }
+    crate::credential::check_lifetime(definition.policy.expires_at, None)
+        .map_err(AppError::Lifetime)?;
     let delivery = Delivery::new(Deadline::start(timeout.min(MAX_TIMEOUT)));
     let result = {
         let operation = operate(backend, definition, executable, &delivery);
@@ -373,9 +394,15 @@ pub async fn run<B: Backend>(
             AppError::Credential(text) => {
                 AppError::Credential(format!("{text}; cleanup unconfirmed: {detail}"))
             }
-            // Only the three variants above can arise after preflight:
-            // usage, configuration, and credential-name errors are raised
-            // before `prepare`.
+            AppError::MissingCredential(text) => {
+                AppError::MissingCredential(format!("{text}; cleanup unconfirmed: {detail}"))
+            }
+            AppError::Lifetime(reason) => {
+                AppError::Credential(format!("{reason}; cleanup unconfirmed: {detail}"))
+            }
+            AppError::Keychain(reason) => {
+                AppError::Credential(format!("{reason}; cleanup unconfirmed: {detail}"))
+            }
             other => other,
         }),
     }
@@ -480,7 +507,7 @@ async fn resolve_value(
         )
     };
     if let Provider::Env { .. } = definition.provider {
-        let secret = provider_for(definition).resolve()?;
+        let secret = crate::credential::issue(definition, None)?;
         secret
             .validate_fill(FILL_VALUE_LIMIT)
             .map_err(|_| unsupported())?;
@@ -504,6 +531,7 @@ async fn resolve_value(
     .await
     {
         Ok(secret) => Ok(secret),
+        Err(ResolveError::Expired) => Err(AppError::Lifetime(crate::credential::LifetimeError::Expired)),
         Err(ResolveError::Value) => Err(unsupported().into()),
         Err(ResolveError::Timeout) => Err(FillError::new(
             Reason::Timeout,
@@ -616,6 +644,7 @@ mod tests {
                 name: variable.to_owned(),
             },
             inject_as: Some("TOKEN".to_owned()),
+            policy: Default::default(),
             usages: vec![CredentialUsage::Environment],
         }
     }

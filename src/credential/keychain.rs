@@ -36,8 +36,8 @@ impl KeychainProvider {
     #[cfg(not(target_os = "macos"))]
     fn write_error(&self, error: impl std::fmt::Display) -> AppError {
         AppError::Credential(format!(
-            "keychain credential '{}' for service '{}' and account '{}' could not be stored: {error}; check the platform keychain and retry 'agentenv credential set {}'",
-            self.credential_name, self.service, self.account, self.credential_name
+            "keychain credential '{}' for service '{}' and account '{}' could not be stored: {error}. Check the platform keychain and retry the same operation",
+            self.credential_name, self.service, self.account
         ))
     }
 
@@ -50,7 +50,7 @@ impl KeychainProvider {
     }
 
     fn missing(&self) -> AppError {
-        AppError::Credential(format!(
+        AppError::MissingCredential(format!(
             "keychain credential '{}' is missing for service '{}' and account '{}'; set it with 'agentenv credential set {}'",
             self.credential_name, self.service, self.account, self.credential_name
         ))
@@ -94,6 +94,55 @@ impl KeychainProvider {
     }
 }
 
+/// Migration never asks the macOS helper to update an existing item. A
+/// matching copy from a previous attempt can be published without a rewrite.
+pub(crate) fn copy_to_keychain(
+    name: &str,
+    service: &str,
+    account: &str,
+    value: Secret,
+) -> Result<(), AppError> {
+    let store = KeychainProvider::new(name.into(), service.into(), account.into());
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    if TestStore::from_environment().is_some() {
+        return store.copy_after_lookup(value);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::macos::client::create(service, account, &value).map_err(AppError::Keychain)? {
+            return Ok(());
+        }
+        compare_destination(store.read()?, &value)
+    }
+    #[cfg(not(target_os = "macos"))]
+    store.copy_after_lookup(value)
+}
+
+fn compare_destination(existing: Secret, value: &Secret) -> Result<(), AppError> {
+    if existing.as_str() == value.as_str() {
+        return Ok(());
+    }
+    Err(AppError::Usage(
+        "the destination already holds another value. Choose an unused keychain item".into(),
+    ))
+}
+
+#[cfg(any(
+    not(target_os = "macos"),
+    all(feature = "test-support", debug_assertions)
+))]
+impl KeychainProvider {
+    // The keyring API has no create-only operation. The caller holds the
+    // configuration writer lock across both the lookup and the save.
+    fn copy_after_lookup(&self, value: Secret) -> Result<(), AppError> {
+        match self.read() {
+            Ok(existing) => compare_destination(existing, &value),
+            Err(AppError::MissingCredential(_)) => self.store(value),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Provider for KeychainProvider {
     fn shallow_status(&self) -> Status {
         keychain_status()
@@ -106,6 +155,7 @@ impl Provider for KeychainProvider {
     fn resolve_confidential(&self, _line_oriented: bool) -> Result<Secret, ConfidentialError> {
         self.read().map_err(|error| match error {
             AppError::Keychain(error) => ConfidentialError::Keychain(error),
+            AppError::MissingCredential(_) => ConfidentialError::Missing,
             _ => ConfidentialError::Execution,
         })
     }

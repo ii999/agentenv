@@ -50,7 +50,10 @@ def main() -> int:
                     raise SystemExit(f"{binary} is not a regular file")
                 archive.add(binary, arcname="bin/" + name, recursive=False, filter=root_owned)
         else:
-            add_tree(archive, repo, ["Cargo.toml", "Cargo.lock", "build.rs", "src", "tests/fixtures/bin"])
+            add_tree(archive, repo, [
+                "Cargo.toml", "Cargo.lock", "build.rs", "src",
+                "adapters/browser/src/bridge.ts", "tests/fixtures/bin",
+            ])
             with tempfile.TemporaryDirectory(prefix="agentenv-lab-dependencies-") as dependencies:
                 vendor = Path(dependencies) / "vendor"
                 subprocess.run([

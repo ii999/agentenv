@@ -119,6 +119,13 @@ no standard output, which the client reads as revision 1.
 
 Revision 2 adds a `delete` request. It locates the generic password item
 without reading its secret, deletes it, and reports whether an item existed.
+Revision 3 adds a `create` request for migration. It calls
+`SecKeychainAddGenericPassword` directly. A duplicate item produces an
+`occupied` receipt, so the client can read and compare the destination to
+recognize an earlier interrupted migration. An unconfirmed save leaves the
+original definition in place. The regular `store` request still supports
+overwriting an item when explicitly setting or rotating it.
+
 Before sending a request that needs a newer revision, the client runs the
 verified installed helper's `--revision` while holding the shared
 installation lock. A lower revision fails with the `helper-outdated` reason

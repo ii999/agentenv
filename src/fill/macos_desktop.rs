@@ -183,7 +183,7 @@ pub fn responsibility_refused() -> FillError {
 /// Whether the login session's screen is locked. While it is, applications
 /// expose no windows to accessibility: `AXWindows` returns the application
 /// element itself, so a search can never succeed.
-fn screen_locked() -> bool {
+pub fn screen_locked() -> bool {
     // SAFETY: the dictionary is owned (create rule) and released once.
     unsafe {
         let session = CGSessionCopyCurrentDictionary();
@@ -828,6 +828,9 @@ fn chunks(units: &[u16]) -> Vec<&[u16]> {
 
 pub struct DesktopBackend {
     target: DesktopTarget,
+    username: Option<super::Username>,
+    prepared_user: Option<Located>,
+    policy: Option<super::FillPolicy>,
     prepared: Option<Located>,
     abandon: Arc<AtomicBool>,
     inspection: Option<JoinHandle<()>>,
@@ -838,9 +841,56 @@ impl DesktopBackend {
         Self {
             target,
             prepared: None,
+            prepared_user: None,
+            username: None,
+            policy: None,
             abandon: Arc::new(AtomicBool::new(false)),
             inspection: None,
         }
+    }
+
+    pub fn with_username(mut self, username: Option<super::Username>) -> Self {
+        self.username = username;
+        self
+    }
+
+    fn user_target(&self, user: &super::Username) -> DesktopTarget {
+        DesktopTarget {
+            role: Some(DesktopRole::TextField),
+            label: Some(user.field.clone()),
+            input: DesktopInput::Value,
+            ..self.target.clone()
+        }
+    }
+
+    async fn locate_allowed(
+        &mut self,
+        target: DesktopTarget,
+        deadline: Deadline,
+        previous: Option<Located>,
+    ) -> Result<Located, FillError> {
+        let policy = self.policy.clone();
+        self.inspect(deadline, move |budget| {
+            let current = locate(&target, budget)?;
+            if let Some(policy) = policy {
+                let bundle =
+                    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
+                        current.pid,
+                    )
+                    .and_then(|app| app.bundleIdentifier())
+                    .ok_or_else(super::destination_denied)?;
+                if !policy.allows_app(&bundle.to_string()) {
+                    return Err(super::destination_denied());
+                }
+            }
+            if previous
+                .is_some_and(|old| current.pid != old.pid || !current.element.same(&old.element))
+            {
+                return Err(fail(Reason::TargetChanged));
+            }
+            Ok(current)
+        })
+        .await
     }
 
     /// Runs read-only inspection on a blocking thread. A dropped waiter
@@ -867,6 +917,16 @@ impl DesktopBackend {
 }
 
 impl Backend for DesktopBackend {
+    fn restrict(&mut self, policy: &super::FillPolicy) -> Result<(), FillError> {
+        if policy.bundle_ids.is_empty()
+            || matches!(&self.target.process, DesktopProcess::BundleId(id) if !policy.allows_app(id))
+        {
+            return Err(super::destination_denied());
+        }
+        self.policy = Some(policy.clone());
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "desktop"
     }
@@ -875,10 +935,18 @@ impl Backend for DesktopBackend {
         if self.target.input == DesktopInput::Keys && !access_state().post_events {
             return Err(key_permission_error());
         }
-        let target = self.target.clone();
         let located = self
-            .inspect(*deadline, move |budget| locate(&target, budget))
+            .locate_allowed(self.target.clone(), *deadline, None)
             .await?;
+        if let Some(user) = &self.username {
+            let other = self
+                .locate_allowed(self.user_target(user), *deadline, None)
+                .await?;
+            if other.pid != located.pid || other.element.same(&located.element) {
+                return Err(fail(Reason::TargetAmbiguous));
+            }
+            self.prepared_user = Some(other);
+        }
         self.prepared = Some(located);
         Ok(())
     }
@@ -888,17 +956,33 @@ impl Backend for DesktopBackend {
             .prepared
             .take()
             .ok_or_else(|| fail(Reason::BackendUnavailable))?;
-        let target = self.target.clone();
-        let located = self
-            .inspect(*delivery.deadline(), move |budget| {
-                let current = locate(&target, budget)?;
-                if current.pid != prepared.pid || !current.element.same(&prepared.element) {
-                    return Err(fail(Reason::TargetChanged));
-                }
-                Ok(current)
-            })
-            .await?;
         let deadline = delivery.deadline();
+        let mut located = self
+            .locate_allowed(self.target.clone(), *deadline, Some(prepared))
+            .await?;
+        if let Some(user) = self.username.clone() {
+            let previous = self
+                .prepared_user
+                .take()
+                .ok_or_else(|| fail(Reason::TargetChanged))?;
+            let field = self
+                .locate_allowed(self.user_target(&user), *deadline, Some(previous))
+                .await?;
+            set_messaging_timeout(deadline);
+            {
+                let value = CFString::new(&user.text);
+                delivery.begin_mutation()?;
+                if field.element.set("AXValue", value.as_CFTypeRef()) != AX_SUCCESS {
+                    return Err(FillError::uncertain(
+                        Reason::DeliveryFailed,
+                        "the application rejected the username",
+                    ));
+                }
+            }
+            located = self
+                .locate_allowed(self.target.clone(), *deadline, Some(located))
+                .await?;
+        }
         match self.target.input {
             DesktopInput::Value => {
                 delivery.check()?;
@@ -921,7 +1005,11 @@ impl Backend for DesktopBackend {
                 // A signal or expiry during the synchronous setter is
                 // reported before success, independent of task scheduling.
                 delivery.check()?;
-                Ok(Effect::FieldFilled)
+                Ok(if self.username.is_some() {
+                    Effect::FieldsFilled
+                } else {
+                    Effect::FieldFilled
+                })
             }
             DesktopInput::Keys => {
                 // Focus and selection change on the owning operation, never

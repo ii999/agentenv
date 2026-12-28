@@ -11,6 +11,7 @@ ENV CARGO_HTTP_TIMEOUT=30 CARGO_NET_RETRY=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROF
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY vendor/ /build/vendor/
 COPY src/ ./src/
+COPY adapters/browser/src/bridge.ts ./adapters/browser/src/bridge.ts
 COPY tests/fixtures/bin/ ./tests/fixtures/bin/
 RUN --mount=type=cache,target=/build/agentenv/target \
     cargo --offline --config 'source.crates-io.replace-with="vendored-sources"' \

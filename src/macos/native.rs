@@ -7,7 +7,7 @@ use core_foundation::base::TCFType;
 use security_framework::base::Error;
 use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
 use security_framework::os::macos::keychain_item::SecKeychainItem;
-use security_framework_sys::base::SecKeychainRef;
+use security_framework_sys::base::{errSecDuplicateItem, SecKeychainRef};
 use security_framework_sys::keychain::{SecKeychainFindGenericPassword, SecKeychainSettings};
 use serde::{Deserialize, Serialize};
 
@@ -247,12 +247,7 @@ pub(crate) fn read(
         .map_err(|_| KeychainFailure::new(KeychainReason::InvalidValue, KeychainOperation::Read))
 }
 
-pub(crate) fn store(
-    keychain: &mut SecKeychain,
-    service: &str,
-    account: &str,
-    secret: &Secret,
-) -> Result<(), KeychainFailure> {
+fn validate_store(service: &str, account: &str, secret: &Secret) -> Result<(), KeychainFailure> {
     validate_selectors(service, account, KeychainOperation::Store)?;
     if u32::try_from(secret.as_str().len()).is_err() {
         return Err(KeychainFailure::new(
@@ -260,6 +255,37 @@ pub(crate) fn store(
             KeychainOperation::Store,
         ));
     }
+    Ok(())
+}
+
+/// SecKeychainAddGenericPassword arbitrates the name even when another
+/// process creates the destination while the Keychain is unlocking.
+pub(crate) fn create(
+    keychain: &mut SecKeychain,
+    service: &str,
+    account: &str,
+    secret: &Secret,
+) -> Result<bool, KeychainFailure> {
+    validate_store(service, account, secret)?;
+    with_unlock(
+        keychain,
+        KeychainOperation::Store,
+        |keychain| match keychain.add_generic_password(service, account, secret.as_str().as_bytes())
+        {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == errSecDuplicateItem => Ok(false),
+            Err(error) => Err(error),
+        },
+    )
+}
+
+pub(crate) fn store(
+    keychain: &mut SecKeychain,
+    service: &str,
+    account: &str,
+    secret: &Secret,
+) -> Result<(), KeychainFailure> {
+    validate_store(service, account, secret)?;
     with_unlock(keychain, KeychainOperation::Store, |keychain| {
         // Query the item reference without reading its old secret. Only an
         // actual missing item permits creation; other failures remain failures.

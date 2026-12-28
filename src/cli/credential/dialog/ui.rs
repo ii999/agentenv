@@ -464,15 +464,19 @@ mod tests {
     const CANARY: &str = "dialog-canary-7mQ9";
 
     fn fixture() -> (Dialog, egui::Context) {
-        let session = Rc::new(RefCell::new(Session::new(CredentialDef {
-            name: "render_fixture".into(),
-            description: "Dialog rendering fixture.".into(),
-            provider: Provider::Env {
-                name: "UNUSED_RENDER_FIXTURE".into(),
+        let session = Rc::new(RefCell::new(Session::new(
+            CredentialDef {
+                name: "render_fixture".into(),
+                description: "Dialog rendering fixture.".into(),
+                provider: Provider::Env {
+                    name: "UNUSED_RENDER_FIXTURE".into(),
+                },
+                inject_as: Some("FIXTURE_VALUE".into()),
+                policy: Default::default(),
+                usages: vec![CredentialUsage::Environment],
             },
-            inject_as: Some("FIXTURE_VALUE".into()),
-            usages: vec![CredentialUsage::Environment],
-        })));
+            Default::default(),
+        )));
         let cancellation = agentenv::cancel::Cancellation::never();
         let dialog = Dialog {
             session,

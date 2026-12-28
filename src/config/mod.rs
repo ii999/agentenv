@@ -11,7 +11,12 @@
 //! never forwarded).
 
 pub mod locate;
+pub mod login;
 pub mod model;
+mod policy;
+mod references;
+pub use policy::{CredentialPolicy, FillPolicy};
+pub use references::CredentialUse;
 pub(crate) mod validate;
 pub mod write;
 

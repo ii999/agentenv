@@ -6,10 +6,11 @@ use agentenv::config::CredentialDef;
 use agentenv::credential::{provider_for, Secret};
 use eframe::egui::{Context, TextBuffer};
 
-use super::{input::Draft, Completion, Failure};
+use super::{input::Draft, Completion, Failure, SavePolicy};
 
 pub(super) struct Session {
     pub definition: CredentialDef,
+    policy: SavePolicy,
     pub draft: Draft,
     pub revealed: bool,
     pub error: Option<String>,
@@ -34,9 +35,10 @@ pub(super) struct StoreError {
 }
 
 impl Session {
-    pub fn new(definition: CredentialDef) -> Self {
+    pub fn new(definition: CredentialDef, policy: SavePolicy) -> Self {
         Self {
             definition,
+            policy,
             draft: Draft::new(),
             revealed: false,
             error: None,
@@ -70,7 +72,7 @@ impl Session {
             return None;
         }
         self.revealed = false;
-        match self.draft.secret() {
+        match self.policy.validate(self.draft.secret()) {
             Ok(secret) => {
                 self.clear_error();
                 self.saving = true;
@@ -78,9 +80,7 @@ impl Session {
             }
             Err(error) => {
                 self.error_details = None;
-                self.error = Some(format!(
-                    "Cannot save: {error}. Edit the value and try again."
-                ));
+                self.error = Some(format!("Cannot save: {error}."));
                 self.focus_input = true;
                 None
             }
@@ -219,17 +219,21 @@ mod tests {
     use agentenv::config::{CredentialUsage, Provider};
 
     pub(super) fn fixture() -> Session {
-        Session::new(CredentialDef {
-            name: "dialog_fixture".into(),
-            description: "Dialog test credential.".into(),
-            // State and renderer tests never dispatch storage. This provider
-            // also refuses stores if an unintended UI action reaches it.
-            provider: Provider::Env {
-                name: "UNUSED_DIALOG_FIXTURE".into(),
+        Session::new(
+            CredentialDef {
+                name: "dialog_fixture".into(),
+                description: "Dialog test credential.".into(),
+                // State and renderer tests never dispatch storage. This provider
+                // also refuses stores if an unintended UI action reaches it.
+                provider: Provider::Env {
+                    name: "UNUSED_DIALOG_FIXTURE".into(),
+                },
+                inject_as: Some("FIXTURE_TOKEN".into()),
+                policy: Default::default(),
+                usages: vec![CredentialUsage::Environment],
             },
-            inject_as: Some("FIXTURE_TOKEN".into()),
-            usages: vec![CredentialUsage::Environment],
-        })
+            SavePolicy::default(),
+        )
     }
 
     #[test]

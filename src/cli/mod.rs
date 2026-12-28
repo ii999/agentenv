@@ -7,8 +7,10 @@
 //! [`validate`], and self-update in [`update`].
 
 mod credential;
+mod doctor;
 mod fill;
 mod keychain;
+mod plan;
 mod project;
 mod signals;
 mod sudo;
@@ -22,11 +24,11 @@ pub use signals::latch_startup_signals;
 use clap::{Args, Subcommand};
 
 use agentenv::config::{is_valid_env_name, Config};
+use agentenv::credential::parse_duration;
 use agentenv::error::AppError;
 use agentenv::path::{single_entry_name, Segments};
 use agentenv::project::{model::ProjectPin, ProjectContext};
 use agentenv::query::{self, render};
-use agentenv::runner::{EnvironmentMode, InjectionPlan};
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -42,6 +44,8 @@ pub enum Command {
     Get { path: String },
     /// Search entries and fields in the active profile.
     Find(FindArgs),
+    /// Diagnose configuration, project requirements and credential availability.
+    Doctor(doctor::DoctorArgs),
     /// Validate the configuration file.
     Validate,
     /// Inspect configured credential definitions.
@@ -100,8 +104,23 @@ pub enum ValueType {
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Entry to inject; repeat this option to combine entries.
-    #[arg(long = "with", value_name = "ENTRY", required = true, num_args = 1)]
+    #[arg(long = "with", value_name = "ENTRY", num_args = 1)]
     pub entries: Vec<String>,
+    /// Preview variable names, sources and conflicts without running anything.
+    #[arg(long)]
+    pub plan: bool,
+    /// Inject this credential directly for this process only, without editing an entry.
+    #[arg(long, value_name = "CREDENTIAL")]
+    pub session: Vec<String>,
+    /// Require this much lifetime on every issued credential at launch.
+    #[arg(long, value_parser = parse_duration)]
+    pub min_ttl: Option<time::Duration>,
+    /// Send the credential to the target's standard input and close the pipe.
+    #[arg(long, value_name = "CREDENTIAL")]
+    pub stdin_from: Option<String>,
+    /// Append one LF after the exact credential bytes.
+    #[arg(long, requires = "stdin_from")]
+    pub stdin_newline: bool,
     /// Launch with a curated minimal environment (base + --keep + injections)
     /// instead of the full parent environment.
     #[arg(long)]
@@ -110,7 +129,7 @@ pub struct RunArgs {
     #[arg(long = "keep", value_name = "NAME", num_args = 1)]
     pub keep: Vec<String>,
     /// The command to launch, after `--`.
-    #[arg(last = true, required = true, value_name = "COMMAND")]
+    #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<String>,
 }
 
@@ -119,6 +138,17 @@ pub struct RunArgs {
 /// (SPEC-002). Diagnostics never reproduce an argument's text at or after its
 /// first `=` (SPEC-004).
 pub fn validate_run_environment_flags(args: &RunArgs) -> Result<(), AppError> {
+    if args.entries.is_empty() && args.session.is_empty() && args.stdin_from.is_none() {
+        return Err(AppError::Usage(
+            "run requires --with <ENTRY>, --session <CREDENTIAL> or --stdin-from <CREDENTIAL>"
+                .into(),
+        ));
+    }
+    if !args.plan && args.command.first().is_none_or(|cmd| cmd.is_empty()) {
+        return Err(AppError::Usage(
+            "use 'agentenv run --with <entry> -- <command> [args...]' or specify --plan".into(),
+        ));
+    }
     if !args.pure && !args.keep.is_empty() {
         return Err(AppError::Usage(
             "--keep requires --pure; add --pure or drop --keep".to_owned(),
@@ -159,7 +189,11 @@ pub struct FindArgs {
     /// Search all profiles without selecting one.
     #[arg(long)]
     pub all_profiles: bool,
-    pub needle: String,
+    /// Match entries injecting all requested environment names.
+    #[arg(long, value_name = "ENV", conflicts_with = "needle")]
+    pub provides: Vec<String>,
+    #[arg(required_unless_present = "provides")]
+    pub needle: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -176,6 +210,10 @@ pub struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommand {
+    /// Create a selection-only .agentenv.toml in the working directory.
+    Init(project::InitArgs),
+    /// Discover missing requirements and apply explicit local values or bindings.
+    Setup(project::SetupArgs),
     /// Report the discovered project's trust state and requirements.
     Status,
     /// Approve the discovered project's current contents.
@@ -187,9 +225,26 @@ pub enum ProjectCommand {
 #[derive(Debug, Subcommand)]
 pub enum CredentialCommand {
     /// List credential definitions without resolving them.
-    List,
+    List {
+        /// Only definitions without profile references.
+        #[arg(long)]
+        unused: bool,
+        /// Only definitions sharing a keychain item.
+        #[arg(long)]
+        shared: bool,
+        /// Only expired credentials or those expiring in this interval (default 7d).
+        #[arg(long, num_args = 0..=1, default_missing_value = "7d", value_parser = parse_duration)]
+        expiring: Option<time::Duration>,
+    },
+    /// Show referencing paths and shared keychain definitions across profiles.
+    Refs { name: String },
     /// Resolve a credential without printing its value.
-    Check { name: String },
+    Check {
+        name: String,
+        /// Require a known remaining lifetime, e.g. 30m.
+        #[arg(long, value_parser = parse_duration)]
+        min_ttl: Option<time::Duration>,
+    },
     /// Store a keychain credential through a local dialog, terminal, or stdin.
     Set {
         name: String,
@@ -197,14 +252,41 @@ pub enum CredentialCommand {
         #[arg(long, value_enum, value_name = "MODE")]
         input: Option<CredentialInput>,
     },
+    /// Rename a credential and its references in every profile.
+    Rename { name: String, new_name: String },
+    /// Copy the value into an unused keychain item, retaining the source.
+    Migrate {
+        name: String,
+        #[arg(long, value_parser = ["keychain"])]
+        to: String,
+        #[arg(long, default_value = "agentenv")]
+        service: String,
+        /// Defaults to the credential name.
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Store a replacement keychain value and optionally renew the expiration.
+    Rotate {
+        name: String,
+        #[arg(long, value_enum)]
+        input: Option<CredentialInput>,
+        /// Also replace the value read by other definitions sharing this item.
+        #[arg(long)]
+        shared: bool,
+        #[command(flatten)]
+        expiry: ExpiryArgs,
+        /// Remove the local expiration after a successful save.
+        #[arg(long, conflicts_with_all = ["ttl","expires_at"])]
+        clear_expiry: bool,
+    },
     /// Add a credential definition to the config file.
-    Add(CredentialAddArgs),
-    /// Replace a credential definition's permitted usages without reading its value.
+    Add(Box<CredentialAddArgs>),
+    /// Edit credential usages, expiration or fill destinations without reading the value.
     Update(CredentialUpdateArgs),
     /// Remove a credential definition that no profile entry references.
     Remove(CredentialRemoveArgs),
     /// Deliver a credential into a browser or desktop destination without printing it.
-    Fill(fill::CredentialFillArgs),
+    Fill(Box<fill::CredentialFillArgs>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -218,8 +300,16 @@ pub enum CredentialInput {
 #[derive(Debug, Args)]
 pub struct CredentialUpdateArgs {
     pub name: String,
-    /// Permitted credential consumer; repeat to permit both authentication stages.
-    #[arg(long = "usage", value_enum, required = true, num_args = 1)]
+    #[command(flatten)]
+    pub policy: PolicyArgs,
+    /// Drop destination restrictions from this definition.
+    #[arg(long, conflicts_with_all = ["allow_origin","allow_bundle_id","allow_executable"])]
+    pub clear_fill_policy: bool,
+    /// Remove the local expiration from this definition.
+    #[arg(long, conflicts_with_all = ["ttl","expires_at"])]
+    pub clear_expiry: bool,
+    /// Permitted credential consumer. Repeat for additional compatible usages.
+    #[arg(long = "usage", value_enum, num_args = 1)]
     pub usages: Vec<CredentialUsageArg>,
     /// Required when selecting environment usage; forbidden otherwise.
     #[arg(long = "inject-as", value_name = "ENV")]
@@ -238,7 +328,37 @@ pub struct CredentialRemoveArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ExpiryArgs {
+    /// Expire after this interval, e.g. 30m or 1d.
+    #[arg(long, value_parser = parse_duration, conflicts_with = "expires_at")]
+    pub ttl: Option<time::Duration>,
+    /// Absolute RFC 3339 expiration time with UTC offset.
+    #[arg(long, value_parser = agentenv::credential::parse_expiry)]
+    pub expires_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyArgs {
+    #[command(flatten)]
+    pub expiry: ExpiryArgs,
+    /// Allow filling this exact HTTP(S) origin. Repeat to permit more origins.
+    #[arg(long)]
+    pub allow_origin: Vec<String>,
+    /// Allow filling this macOS application. Repeat to permit more applications.
+    #[arg(long)]
+    pub allow_bundle_id: Vec<String>,
+    /// Allow filling this Windows application by absolute executable path.
+    #[arg(long)]
+    pub allow_executable: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct CredentialAddArgs {
+    #[command(flatten)]
+    pub policy: PolicyArgs,
+    /// The command returns a fresh JSON object with value and expires_at.
+    #[arg(long, value_parser = ["json"])]
+    pub output: Option<String>,
     /// The credential name ([A-Za-z0-9_-]+).
     pub name: String,
     /// The credential's description.
@@ -280,6 +400,8 @@ pub enum ProviderKind {
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum CredentialUsageArg {
     Environment,
+    Fill,
+    Stdin,
     Sudo,
     SshPassword,
 }
@@ -318,6 +440,15 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
     if let Command::Keychain(args) = invocation.command {
         return keychain::execute(args, invocation.json);
     }
+    if let Command::Doctor(args) = invocation.command {
+        return doctor::execute(
+            args,
+            invocation.profile.as_deref(),
+            &invocation.project,
+            invocation.json,
+            &env,
+        );
+    }
     if matches!(&invocation.command, Command::Validate) {
         if invocation.json {
             return Err(AppError::Usage(
@@ -325,7 +456,7 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             ));
         }
         return validate::validate_config(&env)
-            .map(|()| Output::success("Configuration is valid.\n".to_owned(), String::new()));
+            .map(|_| Output::success("Configuration is valid.\n".to_owned(), String::new()));
     }
     if matches!(
         &invocation.command,
@@ -335,6 +466,9 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             | Command::Credential(CredentialArgs {
                 command: CredentialCommand::Add(_)
                     | CredentialCommand::Update(_)
+                    | CredentialCommand::Rename { .. }
+                    | CredentialCommand::Migrate { .. }
+                    | CredentialCommand::Rotate { .. }
                     | CredentialCommand::Remove(_),
             })
     ) {
@@ -351,44 +485,31 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             )?;
             sudo::execute(&config, profile, args, invocation.json)
         }
-        Command::Validate => unreachable!("validate returns before loading the configuration"),
+        Command::Validate | Command::Doctor(_) => {
+            unreachable!("validate returns before loading the configuration")
+        }
         Command::Set(_)
         | Command::Unset { .. }
         | Command::Init
         | Command::Credential(CredentialArgs {
             command:
-                CredentialCommand::Add(_) | CredentialCommand::Update(_) | CredentialCommand::Remove(_),
+                CredentialCommand::Add(_)
+                | CredentialCommand::Update(_)
+                | CredentialCommand::Rename { .. }
+                | CredentialCommand::Migrate { .. }
+                | CredentialCommand::Rotate { .. }
+                | CredentialCommand::Remove(_),
         }) => {
             unreachable!("write commands return before loading the configuration")
         }
-        Command::Run(args) => {
-            if invocation.json {
-                return Err(AppError::Usage(
-                    "run does not support --json; use 'agentenv run --with <entry> -- <command> [args...]'"
-                        .to_owned(),
-                ));
-            }
-            let profile = select_profile(
-                &config,
-                invocation.profile.as_deref(),
-                &env,
-                &invocation.project,
-            )?;
-            // main validates before the prelude; revalidating here keeps the
-            // invariant local, so a future caller cannot silently discard a
-            // --keep given without --pure (SPEC-AS-003).
-            validate_run_environment_flags(&args)?;
-            let mode = if args.pure {
-                EnvironmentMode::pure(args.keep)?
-            } else {
-                EnvironmentMode::inherit()
-            };
-            let plan = InjectionPlan::build(&config, profile, &args.entries)?;
-            match plan.resolve_and_launch(args.command, mode) {
-                Ok(never) => match never {},
-                Err(error) => Err(error),
-            }
-        }
+        Command::Run(args) => plan::run(
+            &config,
+            args,
+            invocation.profile.as_deref(),
+            &invocation.project,
+            invocation.json,
+            &env,
+        ),
         Command::List(args) if args.profiles => {
             if args.entry.is_some() {
                 return Err(AppError::Usage(
@@ -513,9 +634,12 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
                     &invocation.project,
                 )?]
             };
-            let matches = query::find(&config, selected, &args.needle, &env)?;
+            let Some(needle) = args.needle else {
+                return plan::find(&config, selected, &args.provides, invocation.json, &env);
+            };
+            let matches = query::find(&config, selected, &needle, &env)?;
             let stderr = if matches.is_empty() && !invocation.json {
-                format!("No matches for '{}'.\n", args.needle)
+                format!("No matches for '{needle}'.\n")
             } else {
                 String::new()
             };
@@ -531,9 +655,29 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             })
         }
         Command::Credential(CredentialArgs {
-            command: CredentialCommand::List,
+            command:
+                CredentialCommand::List {
+                    unused,
+                    shared,
+                    expiring,
+                },
         }) => {
-            let credentials = query::credentials(&config, &env);
+            let now = time::OffsetDateTime::now_utc();
+            let credentials = query::credentials(&config, &env)
+                .into_iter()
+                .filter(|view| {
+                    let def = config
+                        .credential(&view.summary.name)
+                        .expect("known definition");
+                    (!unused || config.references(def).is_empty())
+                        && (!shared || !config.sharing_store(def).is_empty())
+                        && expiring.is_none_or(|period| {
+                            def.policy
+                                .expires_at
+                                .is_some_and(|time| time - now <= period)
+                        })
+                })
+                .collect::<Vec<_>>();
             let stdout = if invocation.json {
                 json_line(render::credentials_json(config.version, &credentials))
             } else {
@@ -546,14 +690,29 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             })
         }
         Command::Credential(CredentialArgs {
-            command: CredentialCommand::Check { name },
-        }) => credential::check(&config, &name, invocation.json),
+            command: CredentialCommand::Check { name, min_ttl },
+        }) => credential::check(&config, &name, min_ttl, invocation.json),
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Refs { name },
+        }) => credential::refs(&config, &name, invocation.json),
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Set { name, input },
-        }) => credential::set(&config, &name, input, invocation.json),
+        }) => credential::set(&config, &name, input, invocation.json, Default::default()),
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Fill(args),
-        }) => fill::execute(&config, args, invocation.json),
+        }) => {
+            let profile = if args.with.is_some() {
+                Some(select_profile(
+                    &config,
+                    invocation.profile.as_deref(),
+                    &env,
+                    &invocation.project,
+                )?)
+            } else {
+                None
+            };
+            fill::execute(&config, profile, *args, invocation.json)
+        }
         Command::Project(_) | Command::Update(_) | Command::Keychain(_) => {
             unreachable!("project and update commands return before loading the configuration")
         }

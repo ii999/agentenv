@@ -141,7 +141,7 @@ fn invalid_path(input: &str, reason: &str) -> AppError {
     AppError::Usage(format!("invalid path '{input}': {reason}"))
 }
 
-fn render_segments<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+pub fn render_segments<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     parts
         .map(|part| {
             if part
@@ -227,6 +227,7 @@ mod tests {
                 .parse::<Table>()
                 .unwrap_or_else(|error| panic!("the entry fixture should parse: {error}")),
             sudo_targets: std::collections::BTreeMap::new(),
+            logins: Default::default(),
         }
     }
 

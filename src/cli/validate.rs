@@ -7,11 +7,11 @@ use std::path::Path;
 use agentenv::config::Config;
 use agentenv::error::AppError;
 
-pub(super) fn validate_config(env: &impl Fn(&str) -> Option<String>) -> Result<(), AppError> {
+pub(super) fn validate_config(env: &impl Fn(&str) -> Option<String>) -> Result<Config, AppError> {
     let config_result = Config::load(None, env);
     let permission_result = validate_permissions(None, env);
     match (config_result, permission_result) {
-        (Ok(_), Ok(())) => Ok(()),
+        (Ok(config), Ok(())) => Ok(config),
         (Err(AppError::Config(mut violations)), Err(AppError::Config(permission_violations))) => {
             violations.extend(permission_violations);
             Err(AppError::Config(violations))

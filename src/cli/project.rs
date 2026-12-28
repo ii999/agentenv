@@ -1,5 +1,8 @@
 //! Rendering and mutations for the `agentenv project` command group.
 
+mod setup;
+pub use setup::{InitArgs, SetupArgs};
+
 use std::path::Path;
 
 use serde_json::{json, Value as JsonValue};
@@ -22,6 +25,8 @@ pub(super) fn execute(
 ) -> Result<Output, AppError> {
     let cwd = current_dir()?;
     match &args.command {
+        ProjectCommand::Init(args) => setup::init(&cwd, args, profile_flag, json_output),
+        ProjectCommand::Setup(args) => setup::execute(&cwd, args, profile_flag, json_output, env),
         ProjectCommand::Status => status(&cwd, profile_flag, json_output, env),
         ProjectCommand::Allow => allow(&cwd, json_output, env),
         ProjectCommand::Revoke => revoke(&cwd, json_output, env),
@@ -365,15 +370,18 @@ impl RequirementReport {
     }
 }
 
-struct RequirementEntry {
+pub(super) struct RequirementEntry {
     entry: String,
     reason: String,
-    satisfied: bool,
-    missing: Vec<String>,
+    pub(super) satisfied: bool,
+    pub(super) missing: Vec<String>,
 }
 
 impl RequirementEntry {
-    fn check(requirement: &agentenv::project::model::Requirement, profile: &Profile) -> Self {
+    pub(super) fn check(
+        requirement: &agentenv::project::model::Requirement,
+        profile: &Profile,
+    ) -> Self {
         let Ok(table) = entry_table(profile, &requirement.entry) else {
             return Self {
                 entry: requirement.entry.clone(),

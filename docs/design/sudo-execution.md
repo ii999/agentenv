@@ -62,8 +62,8 @@ record.
   `--agentenv-resolver`, enforcing stage-specific usage gates (`Sudo`,
   `SshPassword`, and `Fill`), caller-owned deadlines, process-group or Job
   Object termination on cancellation, and late-reply disposal.
-- `src/config/model.rs` defines `CredentialUsage` (`environment`, `sudo`,
-  `ssh-password`), requires `inject_as` only when `usages` is `["environment"]`,
+- `src/config/model.rs` defines `CredentialUsage` (`environment`, `fill`, `stdin`,
+  `sudo`, `ssh-password`), requires `inject_as` only for environment use,
   forbids `inject_as` on authentication credentials, and validates
   `kind = "sudo-target"` entries and their transport-specific `sudo` tables on
   load and write.
@@ -235,12 +235,14 @@ Configuration uses version-1 TOML and `credential://` references. The optional
 it:
 
 - Omitted or `["environment"]` permits ordinary environment injection (`run`)
-  and [credential filling](credential-fill.md), and requires `inject_as`.
+  and permits stdin and [credential filling](credential-fill.md). Only
+  environment use requires an `inject_as` name. A definition limited to
+  `fill` and/or `stdin` cannot be exported to an environment.
 - `["sudo"]`, `["ssh-password"]`, or `["ssh-password", "sudo"]` permits the
   named authentication stage(s) and forbids `inject_as` and reference `?as=`
   overrides.
 - Empty arrays, duplicate entries, unknown usage names, and mixing
-  `environment` with an authentication usage are rejected at configuration load
+  any non-authentication purpose with an authentication usage are rejected at configuration load
   and write.
 - Authentication credentials must use the `keychain` or `command` provider; the
   `env` provider is rejected because authentication secrets must not start in
@@ -330,7 +332,7 @@ be non-empty, at most 255 bytes, and free of a leading `-`, whitespace, and
 control characters. Host names and aliases additionally reject `@`, `/`, and
 `\`; account names reject `@`, `:`, `/`, and `\`.
 
-`credential add` accepts repeatable `--usage <environment|sudo|ssh-password>`
+`credential add` accepts repeatable `--usage <environment|fill|stdin|sudo|ssh-password>`
 flags with conditional `--inject-as` validation, and `credential update <name>
 --usage ... [--inject-as ...]` updates permitted usages on an existing
 credential definition without reading or rewriting its stored secret. Whole-file

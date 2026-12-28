@@ -2,7 +2,9 @@
 //!
 //! Planning deliberately completes before a provider is constructed or
 //! resolved. That keeps injection conflicts side-effect free and confines
-//! resolved secrets to the child environment assembled at launch time.
+//! resolved secrets to the selected delivery channels at launch time.
+
+mod stdin;
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -14,14 +16,17 @@ use crate::config::validate::{resolve_in_entry, walk_entry_references};
 use crate::config::{
     Config, CredentialDef, CredentialRef, CredentialUsage, Profile, REFERENCE_PREFIX,
 };
-use crate::credential::{provider_for, Secret};
+use crate::credential::{check_lifetime, issue, Secret};
 use crate::error::AppError;
+use crate::path::render_segments;
 use crate::path::{single_entry_name, Segments};
 use crate::query::{entry_table, scalar_text};
 
 /// A complete, conflict-free set of values to inject into a child process.
-pub struct InjectionPlan {
-    injections: Vec<Injection>,
+pub struct InjectionPlan<'a> {
+    injections: Vec<Injection<'a>>,
+    pub empty_entries: Vec<String>,
+    pub stdin: Option<&'a CredentialDef>,
 }
 
 /// Which parent-environment variables reach the launched target.
@@ -31,7 +36,10 @@ pub struct InjectionPlan {
 /// missing from it, and carries the selection, so the report precedes
 /// injection-conflict detection, credential resolution, and launch whatever
 /// the run's outcome (SPEC-002).
-pub struct EnvironmentMode(ModeInner);
+pub struct EnvironmentMode {
+    inner: ModeInner,
+    pub missing: Vec<String>,
+}
 
 enum ModeInner {
     /// The full parent environment, minus injection-overridden names
@@ -45,16 +53,32 @@ enum ModeInner {
 impl EnvironmentMode {
     /// The default mode: the target inherits the full parent environment.
     pub fn inherit() -> Self {
-        Self(ModeInner::Inherit)
+        Self {
+            inner: ModeInner::Inherit,
+            missing: Vec::new(),
+        }
     }
 
-    /// The `--pure` mode. Snapshots the parent environment, selects the
-    /// curated base plus `keep` carries, and writes-and-flushes one stderr
-    /// line per keep missing from the parent before returning.
-    pub fn pure(keep: Vec<String>) -> Result<Self, AppError> {
+    /// Snapshot the base and explicit keeps. Previews return missing names
+    /// in the report while execution immediately warns on stderr.
+    pub fn pure(keep: Vec<String>, report: bool) -> Result<Self, AppError> {
         let (selected, missing) = select_pure_environment(std::env::vars_os(), &keep);
-        report_missing_keeps(&missing)?;
-        Ok(Self(ModeInner::Pure(selected)))
+        if report {
+            report_missing_keeps(&missing)?;
+        }
+        Ok(Self {
+            inner: ModeInner::Pure(selected),
+            missing,
+        })
+    }
+
+    pub fn carries(&self, name: &str) -> bool {
+        match &self.inner {
+            ModeInner::Inherit => std::env::var_os(name).is_some(),
+            ModeInner::Pure(selected) => selected
+                .iter()
+                .any(|(key, _)| same_os_environment_name(key, name)),
+        }
     }
 }
 
@@ -126,20 +150,21 @@ const PURE_BASE: &[&str] = &[
     "AGENTENV_NO_PROJECT",
 ];
 
-enum Injection {
+enum Injection<'a> {
     Credential {
         name: String,
-        definition: CredentialDef,
+        definition: &'a CredentialDef,
         target: String,
     },
     Plain {
         source: String,
+        field: String,
         target: String,
         value: String,
     },
 }
 
-impl Injection {
+impl Injection<'_> {
     fn source_name(&self) -> &str {
         match self {
             Self::Credential { name, .. } => name,
@@ -173,28 +198,125 @@ impl Injection {
     }
 }
 
-impl InjectionPlan {
+/// A value-free view for discovery and diagnostics.
+pub struct Mapping<'a> {
+    pub target: &'a str,
+    pub source: &'a str,
+    pub credential: Option<&'a CredentialDef>,
+}
+
+impl<'a> InjectionPlan<'a> {
+    pub fn mappings(&self) -> impl Iterator<Item = Mapping<'_>> {
+        self.injections.iter().map(|injection| match injection {
+            Injection::Credential {
+                name,
+                target,
+                definition,
+            } => Mapping {
+                target,
+                source: name,
+                credential: Some(definition),
+            },
+            Injection::Plain { target, field, .. } => Mapping {
+                target,
+                source: field,
+                credential: None,
+            },
+        })
+    }
+
+    pub fn provides(&self, targets: &[String]) -> bool {
+        targets.iter().all(|requested| {
+            self.injections
+                .iter()
+                .any(|injection| same_environment_name(injection.target(), requested))
+        })
+    }
+
+    pub fn definitions(&self) -> impl Iterator<Item = &'a CredentialDef> + '_ {
+        self.injections
+            .iter()
+            .filter_map(|injection| match injection {
+                Injection::Credential { definition, .. } => Some(*definition),
+                Injection::Plain { .. } => None,
+            })
+            .chain(self.stdin)
+    }
+
+    pub fn for_entry(cfg: &'a Config, entry_name: &str, entry: &Table) -> Result<Self, AppError> {
+        Self::collect(cfg, vec![(entry_name.to_owned(), entry)], &[], None)
+    }
+
     /// Collects, deduplicates, and conflict-checks the requested entries.
     /// Provider construction and resolution happen only in
     /// [`Self::resolve_and_launch`].
-    pub fn build(cfg: &Config, profile: &Profile, entries: &[String]) -> Result<Self, AppError> {
-        let mut injections = Vec::new();
+    pub fn build(
+        cfg: &'a Config,
+        profile: Option<&Profile>,
+        entries: &[String],
+        sessions: &[String],
+        stdin: Option<&str>,
+    ) -> Result<Self, AppError> {
         let mut selected = Vec::new();
-
         for argument in entries {
             let entry_name = single_entry_name(argument)?;
-            let table = entry_table(profile, &entry_name)?;
+            let table = entry_table(profile.ok_or_else(run_usage_error)?, &entry_name)?;
             selected.push((entry_name, table));
+        }
+        Self::collect(cfg, selected, sessions, stdin)
+    }
+
+    fn collect(
+        cfg: &'a Config,
+        selected: Vec<(String, &Table)>,
+        sessions: &[String],
+        stdin: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut injections = Vec::new();
+        let mut empty_entries = Vec::new();
+        let lookup = |name: &str, usage: CredentialUsage| {
+            let definition = cfg.credential(name).ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "credential '{name}' is not defined. Run 'agentenv credential list'"
+                ))
+            })?;
+            if !definition.permits(usage) {
+                return Err(AppError::Injection(format!(
+                    "credential '{name}' does not permit {} use",
+                    usage.token()
+                )));
+            }
+            Ok(definition)
+        };
+        let stdin = stdin
+            .map(|name| lookup(name, CredentialUsage::Stdin))
+            .transpose()?;
+        for name in sessions {
+            let definition = lookup(name, CredentialUsage::Environment)?;
+            injections.push(Injection::Credential {
+                name: name.clone(),
+                definition,
+                target: definition.inject_as.clone().expect("environment target"),
+            });
         }
         // Inspect every credential reference before planning any injection.
         // This prevents a mixed entry or later entry from causing an
         // authentication credential to be resolved by ordinary `run`.
-        for (_, table) in &selected {
-            reject_authentication_references(cfg, table)?;
+        for (entry_name, table) in &selected {
+            if table.get("kind").and_then(Value::as_str) == Some("login") {
+                return Err(AppError::Injection(format!(
+                    "'{entry_name}' is a login. Use 'credential fill --with'"
+                )));
+            }
+            check_environment_usage(cfg, table)?;
         }
         for (entry_name, table) in selected {
+            let count = injections.len();
             collect_references(cfg, table, &mut injections);
             collect_inject_values(&entry_name, table, &mut injections);
+            if count == injections.len() && !empty_entries.contains(&entry_name) {
+                empty_entries.push(entry_name);
+            }
         }
 
         let mut deduplicated = Vec::new();
@@ -220,6 +342,8 @@ impl InjectionPlan {
 
         Ok(Self {
             injections: deduplicated,
+            empty_entries,
+            stdin,
         })
     }
 
@@ -230,28 +354,34 @@ impl InjectionPlan {
         self,
         cmd: Vec<String>,
         mode: EnvironmentMode,
+        stdin_newline: bool,
+        minimum: Option<time::Duration>,
     ) -> Result<Infallible, AppError> {
         let Some(program) = cmd.first().filter(|program| !program.is_empty()) else {
             return Err(run_usage_error());
         };
 
-        let inherited: Vec<(OsString, OsString)> = match mode.0 {
+        let inherited: Vec<(OsString, OsString)> = match mode.inner {
             ModeInner::Inherit => std::env::vars_os().collect(),
             ModeInner::Pure(selected) => selected,
         };
 
         let mut resolved = Vec::<(String, Secret)>::new();
-        for injection in &self.injections {
-            let Injection::Credential {
-                name, definition, ..
-            } = injection
-            else {
-                continue;
-            };
-            if resolved.iter().any(|(known, _)| known == name) {
-                continue;
+        for definition in self.definitions() {
+            if !resolved.iter().any(|(known, _)| *known == definition.name) {
+                let resolve = if self
+                    .stdin
+                    .is_some_and(|stdin| stdin.name == definition.name)
+                {
+                    crate::credential::inspect
+                } else {
+                    issue
+                };
+                resolved.push((definition.name.clone(), resolve(definition, minimum)?));
             }
-            resolved.push((name.clone(), provider_for(definition).resolve()?));
+        }
+        for (_, value) in &resolved {
+            check_lifetime(value.expires_at(), minimum).map_err(AppError::Lifetime)?;
         }
 
         let mut environment: Vec<(OsString, OsString)> = inherited
@@ -276,11 +406,19 @@ impl InjectionPlan {
             environment.push((OsString::from(injection.target()), OsString::from(value)));
         }
 
-        launch(program, &cmd[1..], environment)
+        let stdin = self.stdin.map(|definition| {
+            let index = resolved
+                .iter()
+                .position(|(name, _)| *name == definition.name)
+                .expect("stdin credential was resolved");
+            resolved.swap_remove(index).1
+        });
+        drop(resolved);
+        launch(program, &cmd[1..], environment, stdin, stdin_newline)
     }
 }
 
-fn collect_references(cfg: &Config, entry: &Table, injections: &mut Vec<Injection>) {
+fn collect_references<'a>(cfg: &'a Config, entry: &Table, injections: &mut Vec<Injection<'a>>) {
     walk_entry_references(entry, &mut |_, reference| {
         let Ok(reference) = reference else {
             return;
@@ -290,17 +428,16 @@ fn collect_references(cfg: &Config, entry: &Table, injections: &mut Vec<Injectio
             .expect("validated credential references name defined credentials");
         injections.push(Injection::Credential {
             name: definition.name.clone(),
-            definition: definition.clone(),
-            target: reference
-                .target_override
-                .clone()
-                .or_else(|| definition.inject_as.clone())
-                .expect("environment credentials have a validated inject_as"),
+            definition,
+            target: definition
+                .injection_target(reference)
+                .expect("environment credentials have a validated inject_as")
+                .to_owned(),
         });
     });
 }
 
-fn reject_authentication_references(cfg: &Config, entry: &Table) -> Result<(), AppError> {
+fn check_environment_usage(cfg: &Config, entry: &Table) -> Result<(), AppError> {
     fn inspect(cfg: &Config, value: &Value) -> Option<String> {
         match value {
             Value::String(text) if text.starts_with(REFERENCE_PREFIX) => {
@@ -317,8 +454,16 @@ fn reject_authentication_references(cfg: &Config, entry: &Table) -> Result<(), A
     let Some(name) = entry.values().find_map(|value| inspect(cfg, value)) else {
         return Ok(());
     };
+    let def = cfg
+        .credential(&name)
+        .expect("the referenced credential was found");
+    let restriction = if def.usages.iter().any(|usage| usage.authentication()) {
+        "is restricted to authentication use"
+    } else {
+        "does not permit environment use"
+    };
     Err(AppError::Injection(format!(
-        "credential '{name}' is restricted to authentication use and cannot be exported by 'agentenv run'; select an environment credential instead"
+        "credential '{name}' {restriction} and cannot be exported by 'agentenv run'. Select an environment credential"
     )))
 }
 
@@ -336,6 +481,11 @@ fn collect_inject_values(entry_name: &str, entry: &Table, injections: &mut Vec<I
             .expect("validated inject entries resolve inside their entry");
         injections.push(Injection::Plain {
             source: format!("{entry_name}.inject.{target}"),
+            field: format!(
+                "{}.{}",
+                render_segments(std::iter::once(entry_name)),
+                segments.render()
+            ),
             target: target.clone(),
             value: scalar_text(value),
         });
@@ -427,9 +577,14 @@ fn launch(
     program: &str,
     args: &[String],
     environment: Vec<(OsString, OsString)>,
+    stdin: Option<Secret>,
+    stdin_newline: bool,
 ) -> Result<Infallible, AppError> {
     let mut command = Command::new(program);
     command.args(args).env_clear().envs(environment);
+    if let Some(secret) = stdin {
+        return stdin::launch(command, secret, stdin_newline);
+    }
 
     #[cfg(unix)]
     {

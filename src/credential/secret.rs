@@ -44,7 +44,7 @@ pub struct CapturedSecret(Zeroizing<Vec<u8>>);
 ///     requires_serialize(value);
 /// }
 /// ```
-pub struct Secret(Zeroizing<String>);
+pub struct Secret(Zeroizing<String>, Option<time::OffsetDateTime>);
 
 /// A validation failure that intentionally carries no candidate bytes.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -86,11 +86,20 @@ impl CapturedSecret {
         if value.is_empty() {
             return Err(SecretDomainError::Empty);
         }
-        Ok(Secret(Zeroizing::new(value.to_owned())))
+        Ok(Secret(Zeroizing::new(value.to_owned()), None))
     }
 }
 
 impl Secret {
+    pub fn expires_at(&self) -> Option<time::OffsetDateTime> {
+        self.1
+    }
+
+    pub(crate) fn with_cutoff(mut self, cutoff: Option<time::OffsetDateTime>) -> Self {
+        self.1 = self.1.into_iter().chain(cutoff).min();
+        self
+    }
+
     /// Checks the full UTF-8 value at each authentication response boundary.
     /// The caller supplies its independently verified transport byte limit.
     pub fn validate_authentication(&self, limit: usize) -> Result<(), SecretDomainError> {
