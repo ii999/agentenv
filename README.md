@@ -1182,6 +1182,11 @@ deleting a Keychain item needs credential helper revision 2 or later. See
 
 ### Encrypted local vault
 
+**The vault is optional.** Upgrading agentenv does not migrate credentials.
+If you use `keychain`, `env` or `command`, you can keep your current
+configuration and skip vault setup entirely. You can also migrate individual
+credentials later and leave the rest with their current providers.
+
 The vault keeps ordinary credentials and authentication passwords under
 independent random keys. Environment injection, stdin delivery and form
 filling use the ordinary domain. The privileged domain contains slots with
