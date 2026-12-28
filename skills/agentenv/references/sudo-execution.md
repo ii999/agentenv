@@ -4,11 +4,11 @@ Use this reference only for typed `sudo-target` entries. The target binds the
 transport, account, credential references, sudo executable, and SSH trust
 policy. Do not overwrite an existing non-`sudo-target` entry without asking. If
 privileged execution is directly required by the task and no `sudo-target` or
-authentication credential is defined yet, create the `keychain` authentication
-credential and the target entry (confirming any undetermined SSH host or target
-parameters with the user first), open `agentenv credential set <name> --input dialog --json`
-to store the password, and execute the command rather than leaving the step
-unexecuted.
+authentication credential is defined yet, confirm any undetermined SSH host
+or target parameters first. Create the authentication credential and the
+target entry. Default to `keychain` for independent authorization unless the
+user has chosen another supported provider. Follow the storage checks below
+and execute the command when the credential is available.
 
 ## Run, inspect, and check
 
@@ -41,10 +41,21 @@ agentenv credential set prod_account --input dialog --json
 agentenv credential update prod_account --usage sudo --usage ssh-password
 ```
 
-When a `keychain` authentication credential has no stored value yet — whether
-you just defined it or `sudo` / `credential check` reported that the keychain
-item is missing — tell the user you are opening the local credential window,
-launch `agentenv credential set <name> --input dialog --json` without a PTY,
+When the user chooses `vault`, keep the authentication-only usages and use
+`--provider vault` without `--service` or `--account`. All such slots use the
+privileged domain. The first use requires Touch ID on macOS or Windows
+verification on an interactive desktop. Windows sign-in can verify the
+same account when Hello is unavailable. The user completes the system
+prompt directly. Tell the user that confirmation covers
+all privileged slots for 24 hours, including lock and sleep. A diagnostic
+check cannot start a grant. Respect cancellations and report verification
+failures. Follow [Local vault](../SKILL.md#local-vault) to
+check for an existing value before opening the editor. A missing file or
+master key calls for recovery.
+
+For a missing keychain item or a confirmed missing slot in a verified vault,
+tell the user you are opening the local credential window. Launch
+`agentenv credential set <name> --input dialog --json` without a PTY,
 wait for `status: "stored"`, and then continue the task without stopping first
 to ask whether to open the window. On a remote or headless host without a
 graphical session, explain that limitation and ask the user to run

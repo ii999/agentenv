@@ -43,8 +43,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Most credential cases use the test-only store. The native Windows case
-      # creates and removes one uniquely named synthetic Credential Manager entry.
+      # Native Windows cases use disposable, randomly named Credential Manager
+      # entries. Verification of an actual Windows account is opt-in.
       - name: Run tests
         id: native_tests
         run: cargo test --features test-support --no-fail-fast
@@ -72,11 +72,26 @@ jobs:
           cargo test --features test-support --locked --test update
           macos_login_keychain::installer_and_update_preserve_login_keychain_authorization
           -- --ignored --exact --test-threads=1 --nocapture
-      - name: Windows lint (both provider configurations)
+      - name: Windows lint (default features)
         if: runner.os == 'Windows'
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --features test-support -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Windows lint (test-support)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --features test-support -- -D warnings
+      - name: Verify detached Windows vault dialogs
+        if: runner.os == 'Windows'
+        run: >-
+          cargo test --features test-support --locked --lib
+          credential::vault::privilege::windows::tests::detached_owner_dialog
+          -- --ignored --exact --test-threads=1 --nocapture
+      - name: Verify Windows account authentication with a disposable local user
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          AGENTENV_TEST_TEMPORARY_WINDOWS_USER: "1"
+        run: >-
+          cargo test --features test-support --locked --lib
+          credential::vault::privilege::windows::account::hosted::hosted_account_verification
+          -- --ignored --exact --test-threads=1 --nocapture
       - name: Native Windows OpenSSH loopback fixture
         if: runner.os == 'Windows'
         run: |

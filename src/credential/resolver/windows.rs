@@ -43,6 +43,7 @@ pub(super) async fn resolve(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        // The resolver owns its authentication UI, independent of the terminal.
         .creation_flags(CREATE_NO_WINDOW);
     for name in [
         "RUST_LOG",

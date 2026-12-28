@@ -20,7 +20,7 @@ const GRAPHICAL: u32 = 0x10;
 const REMOTE: u32 = 0x1000;
 const ERR_USER_CANCELLED: i32 = -128;
 const ERR_AUTH_FAILED: i32 = -25293;
-const ERR_NO_ENTRY: i32 = -25300;
+pub(super) const ERR_NO_ENTRY: i32 = -25300;
 const ERR_INTERACTION_NOT_ALLOWED: i32 = -25308;
 const ERR_INTERACTION_REQUIRED: i32 = -25315;
 
@@ -205,7 +205,7 @@ fn unlock_for_operation(
 /// Authenticated native operations may race a system lock after the initial
 /// observation. Unlock at most once, then resume only an authentication-failed
 /// operation. An unlocked Keychain's ACL denial is not a lock condition.
-fn with_unlock<T>(
+pub(super) fn with_unlock<T>(
     keychain: &mut SecKeychain,
     operation: KeychainOperation,
     mut perform: impl FnMut(&SecKeychain) -> Result<T, Error>,

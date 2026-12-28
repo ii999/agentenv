@@ -7,14 +7,17 @@ mod env;
 mod keychain;
 mod keychain_error;
 mod lifetime;
+pub(crate) use lifetime::validate_uses;
 pub use lifetime::{
     check_lifetime, inspect, issue, parse_duration, parse_expiry, timestamp, LifetimeError,
+    ResolutionSession,
 };
 pub mod resolver;
 mod secret;
 mod shallow;
 #[cfg(all(feature = "test-support", debug_assertions))]
 mod test_store;
+pub mod vault;
 
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("the test-support feature is restricted to debug builds");
@@ -45,6 +48,7 @@ pub enum ConfidentialError {
     Value,
     /// A native Keychain failure with structured, secret-free diagnostics.
     Keychain(KeychainFailure),
+    Vault(vault::VaultError),
 }
 
 /// The common interface for a configured credential provider.
@@ -68,10 +72,14 @@ pub trait Provider {
 
 /// Selects the provider adapter for a validated credential definition.
 pub fn provider_for(definition: &CredentialDef) -> Box<dyn Provider> {
-    provider_with_io(definition, true)
+    provider_with_io(definition, true, 255)
 }
 
-fn provider_with_io(definition: &CredentialDef, interactive: bool) -> Box<dyn Provider> {
+fn provider_with_io(
+    definition: &CredentialDef,
+    interactive: bool,
+    limit: usize,
+) -> Box<dyn Provider> {
     match &definition.provider {
         ProviderDef::Env { name } => {
             Box::new(env::EnvProvider::new(definition.name.clone(), name.clone()))
@@ -81,6 +89,10 @@ fn provider_with_io(definition: &CredentialDef, interactive: bool) -> Box<dyn Pr
             service.clone(),
             account.clone(),
         )),
+        ProviderDef::Vault { slot } => Box::new(vault::VaultProvider {
+            slot: slot.clone(),
+            auth_limit: definition.privileged().then_some(limit),
+        }),
         ProviderDef::Command { argv } => Box::new(command::CommandProvider::new(
             definition.name.clone(),
             argv.clone(),
@@ -118,11 +130,11 @@ fn windows_target((service, account): (&str, &str)) -> String {
     format!("{account}.{service}").to_lowercase()
 }
 
-/// Deletes the value a keychain definition reads from the platform credential
-/// store. Env and command credentials are managed outside agentenv and are
-/// refused with a usage error.
+/// Deletes the stored value of a keychain or vault definition. Environment
+/// and command credentials are managed externally.
 pub fn delete_stored(definition: &CredentialDef) -> Result<StoredDeletion, AppError> {
     match &definition.provider {
+        ProviderDef::Vault { slot } => vault::delete(slot, definition.privileged()),
         ProviderDef::Keychain { service, account } => keychain::KeychainProvider::new(
             definition.name.clone(),
             service.clone(),

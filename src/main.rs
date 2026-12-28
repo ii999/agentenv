@@ -53,7 +53,7 @@ fn main() {
     }
     let project = if matches!(
         &command,
-        Command::Project(_) | Command::Update(_) | Command::Keychain(_)
+        Command::Project(_) | Command::Update(_) | Command::Keychain(_) | Command::Vault(_)
     ) {
         ProjectContext::None
     } else {

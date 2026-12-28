@@ -317,7 +317,7 @@ inject = "x"
 
 [credentials.c]
 description = "d"
-provider = "vault"
+provider = "unknown-provider"
 name = "X"
 inject_as = "X"
 "#;

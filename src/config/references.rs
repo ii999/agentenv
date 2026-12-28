@@ -60,16 +60,19 @@ impl Config {
     }
 
     pub fn sharing_store(&self, definition: &CredentialDef) -> Vec<String> {
-        let Provider::Keychain { service, account } = &definition.provider else {
-            return Vec::new();
-        };
         self.credentials
             .iter()
             .filter(|other| other.name != definition.name)
-            .filter(|other| {
-                matches!(&other.provider,
-                Provider::Keychain { service: s, account: a }
-                    if crate::credential::same_keychain_item((s, a), (service, account)))
+            .filter(|other| match (&definition.provider, &other.provider) {
+                (
+                    Provider::Keychain { service, account },
+                    Provider::Keychain {
+                        service: s,
+                        account: a,
+                    },
+                ) => crate::credential::same_keychain_item((s, a), (service, account)),
+                (Provider::Vault { slot }, Provider::Vault { slot: second }) => slot == second,
+                _ => false,
             })
             .map(|other| other.name.clone())
             .collect()

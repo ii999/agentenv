@@ -78,54 +78,116 @@ pub fn check_lifetime(
 /// Resolve once per operation, retaining the earlier of the configured
 /// cutoff and the provider's lease. A minimum requires positive evidence.
 pub fn issue(def: &CredentialDef, minimum: Option<Duration>) -> Result<Secret, AppError> {
-    obtain(def, minimum, true)
+    ResolutionSession::default().issue(def, minimum)
 }
 
 /// A machine-readable check or migration must never pipe arbitrary provider
 /// diagnostics into the caller or consume input intended for another step.
 pub fn inspect(def: &CredentialDef, minimum: Option<Duration>) -> Result<Secret, AppError> {
-    obtain(def, minimum, false)
+    ResolutionSession::default().inspect(def, minimum)
 }
 
-fn obtain(
-    def: &CredentialDef,
-    minimum: Option<Duration>,
-    interactive: bool,
-) -> Result<Secret, AppError> {
-    let expiration = def.policy.expires_at;
-    check_lifetime(
-        expiration,
-        if def.policy.lease && expiration.is_none() {
-            None
-        } else {
-            minimum
-        },
-    )
-    .map_err(AppError::Lifetime)?;
-    let provider = provider_with_io(def, interactive);
-    let value = if def.usages.iter().any(|usage| usage.authentication()) {
-        let value = provider.resolve_confidential(false).map_err(|e| match e {
-            ConfidentialError::Lifetime(reason) => AppError::Lifetime(reason),
-            ConfidentialError::Keychain(failure) => AppError::Keychain(failure),
-            ConfidentialError::Missing => {
-                AppError::MissingCredential(format!("credential '{}' is missing", def.name))
+/// A bounded group of lookups. Drop it before launching another process.
+/// External providers are still invoked on each issuance.
+#[derive(Default)]
+pub struct ResolutionSession {
+    vault: super::vault::Snapshot,
+}
+
+impl ResolutionSession {
+    /// Diagnostics for privileged entries never release a password to the
+    /// calling CLI or establish a reusable authentication grant.
+    pub fn check(
+        &self,
+        def: &CredentialDef,
+        minimum: Option<Duration>,
+        interactive: bool,
+    ) -> Result<Option<OffsetDateTime>, AppError> {
+        if let crate::config::Provider::Vault { slot } = &def.provider {
+            if def.privileged() {
+                check_lifetime(def.policy.expires_at, minimum).map_err(AppError::Lifetime)?;
+                self.vault.check_privileged(slot)?;
+                check_lifetime(def.policy.expires_at, minimum).map_err(AppError::Lifetime)?;
+                return Ok(def.policy.expires_at);
             }
-            _ => AppError::Credential(format!(
-                "could not read the authentication credential '{}'",
-                def.name
-            )),
-        })?;
+        }
+        self.obtain(def, minimum, interactive)
+            .map(|value| value.expires_at())
+    }
+
+    pub fn issue(
+        &self,
+        def: &CredentialDef,
+        minimum: Option<Duration>,
+    ) -> Result<Secret, AppError> {
+        self.obtain(def, minimum, true)
+    }
+
+    pub fn inspect(
+        &self,
+        def: &CredentialDef,
+        minimum: Option<Duration>,
+    ) -> Result<Secret, AppError> {
+        self.obtain(def, minimum, false)
+    }
+
+    fn obtain(
+        &self,
+        def: &CredentialDef,
+        minimum: Option<Duration>,
+        interactive: bool,
+    ) -> Result<Secret, AppError> {
+        let expiration = def.policy.expires_at;
+        check_lifetime(
+            expiration,
+            if def.policy.lease && expiration.is_none() {
+                None
+            } else {
+                minimum
+            },
+        )
+        .map_err(AppError::Lifetime)?;
+        let authentication = def.privileged();
+        let value = if let crate::config::Provider::Vault { slot } = &def.provider {
+            if authentication {
+                return Err(super::vault::VaultError::DomainMismatch.into());
+            }
+            self.vault.resolve(slot)?
+        } else if authentication {
+            provider_with_io(def, interactive, 255)
+                .resolve_confidential(false)
+                .map_err(|e| match e {
+                    ConfidentialError::Lifetime(reason) => AppError::Lifetime(reason),
+                    ConfidentialError::Keychain(failure) => AppError::Keychain(failure),
+                    ConfidentialError::Vault(reason) => AppError::Vault(reason),
+                    ConfidentialError::Missing => {
+                        AppError::MissingCredential(format!("credential '{}' is missing", def.name))
+                    }
+                    _ => AppError::Credential(format!(
+                        "could not read the authentication credential '{}'",
+                        def.name
+                    )),
+                })?
+        } else {
+            provider_with_io(def, interactive, 255).resolve()?
+        }
+        .with_cutoff(expiration);
+        validate_uses(def, &value)?;
+        check_lifetime(value.expires_at(), minimum).map_err(AppError::Lifetime)?;
+        Ok(value)
+    }
+}
+
+/// Shared items may serve multiple consumers, each with its own input limits.
+pub(crate) fn validate_uses(def: &CredentialDef, value: &Secret) -> Result<(), AppError> {
+    if def.usages.iter().any(|usage| usage.authentication()) {
         value.validate_authentication(255).map_err(|_| {
             AppError::Credential(format!(
                 "credential '{}' is invalid for authentication",
                 def.name
             ))
         })?;
-        value
-    } else {
-        provider.resolve()?
     }
-    .with_cutoff(expiration);
     if def.usages == [CredentialUsage::Fill] {
         value.validate_fill(FILL_VALUE_LIMIT).map_err(|_| {
             AppError::Credential(format!(
@@ -134,8 +196,7 @@ fn obtain(
             ))
         })?;
     }
-    check_lifetime(value.expires_at(), minimum).map_err(AppError::Lifetime)?;
-    Ok(value)
+    Ok(())
 }
 
 pub(super) fn decode_lease(bytes: &[u8]) -> Result<Secret, LifetimeError> {

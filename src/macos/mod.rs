@@ -7,9 +7,10 @@ pub(crate) mod native;
 pub(crate) mod protocol;
 pub mod responsibility;
 pub mod signing;
+mod vault;
 
 pub use native::{Diagnostic, LockSettings, SessionStatus, UnlockReport};
-pub use protocol::{CREATE_REVISION, DELETE_REVISION};
+pub use protocol::{CREATE_REVISION, DELETE_REVISION, VAULT_REVISION};
 
 /// Inspects the current session without resolving credentials or enrolling an identity.
 pub fn diagnose() -> Result<Diagnostic, crate::credential::KeychainFailure> {

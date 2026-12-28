@@ -18,13 +18,13 @@ pub(super) fn check(
     minimum: Option<time::Duration>,
     json: bool,
 ) -> Result<Output, AppError> {
-    use agentenv::credential::{inspect, issue, timestamp};
+    use agentenv::credential::{timestamp, ResolutionSession};
     use serde_json::json;
-    let resolve = if json { inspect } else { issue };
-    let result = credential_for(config, name).and_then(|definition| resolve(definition, minimum));
+    let result = credential_for(config, name)
+        .and_then(|definition| ResolutionSession::default().check(definition, minimum, !json));
     match result {
-        Ok(value) => {
-            let expiry = value.expires_at().map(timestamp);
+        Ok(expiry) => {
+            let expiry = expiry.map(timestamp);
             let stdout = if json {
                 super::json_line(
                     json!({"version":1,"credential":name,"status":"available","expires_at":expiry}),
@@ -56,6 +56,7 @@ pub(super) fn failure_reason(error: &AppError) -> serde_json::Value {
         AppError::Lifetime(reason) => json!(reason),
         AppError::MissingCredential(_) => json!("missing"),
         AppError::Keychain(failure) => json!(failure.reason),
+        AppError::Vault(reason) => json!(reason),
         _ => json!("provider-failed"),
     }
 }
@@ -81,7 +82,11 @@ pub(super) fn refs(config: &Config, name: &str, json: bool) -> Result<Output, Ap
             ));
         }
         if !shared.is_empty() {
-            text.push_str(&format!("Shared keychain item: {}\n", shared.join(", ")));
+            text.push_str(&format!(
+                "Shared {} item: {}\n",
+                definition.provider.kind(),
+                shared.join(", ")
+            ));
         }
         text
     };
@@ -101,13 +106,21 @@ pub(super) fn set(
         ));
     }
     let credential = credential_for(config, name)?;
-    if !matches!(&credential.provider, Provider::Keychain { .. }) {
+    if !matches!(
+        &credential.provider,
+        Provider::Keychain { .. } | Provider::Vault { .. }
+    ) {
         return Err(AppError::Usage(format!(
             "credential '{}' uses the {} provider and is managed externally; use its provider's tooling, then run 'agentenv credential check {}'",
             name,
             credential.provider.kind(),
             name
         )));
+    }
+    if matches!(credential.provider, Provider::Vault { .. })
+        && !agentenv::credential::vault::location()?.1
+    {
+        return Err(agentenv::credential::vault::VaultError::Uninitialized.into());
     }
     if input == Some(CredentialInput::Dialog) {
         return Ok(dialog::edit_and_store(credential, policy).output(name, json));

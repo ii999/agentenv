@@ -286,6 +286,59 @@ fn native_helper_preserves_values_and_setup_and_classifies_lock_and_store_failur
 }
 
 #[test]
+fn native_vault_survives_helper_reuse_and_original_cleanup() {
+    let _interaction = KEYCHAIN_INTERACTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+    let mut fixture = Fixture::new();
+    success(&fixture.setup(false));
+    let original_config = fs::read(&fixture.config).unwrap();
+    success(&fixture.store("synthetic-vault-value", false));
+    success(&fixture.run(&["vault", "migrate", "--all"]));
+    success(&fixture.run(&["vault", "status", "--verify"]));
+    let vault_config = fs::read(&fixture.config).unwrap();
+    assert!(vault_config != original_config);
+    fs::write(&fixture.config, &original_config).unwrap();
+    success(&fixture.run(&["credential", "check", "fixture"]));
+    fs::write(&fixture.config, &vault_config).unwrap();
+    success(&fixture.run(&["vault", "cleanup", "--all", "--yes"]));
+    fs::write(&fixture.config, original_config).unwrap();
+    let removed = fixture.run(&["credential", "check", "fixture", "--json"]);
+    assert_eq!(removed.status.code(), Some(4));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&removed.stdout).unwrap()["reason"],
+        "missing"
+    );
+    fs::write(&fixture.config, vault_config).unwrap();
+    success(&fixture.setup(false));
+    let delivered = fixture.run(&[
+        "run",
+        "--with",
+        "token",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"test "$AGENTENV_SYNTHETIC_TOKEN" = synthetic-vault-value"#,
+    ]);
+    success(&delivered);
+    assert!(delivered.stdout.is_empty() && delivered.stderr.is_empty());
+    assert_eq!(
+        unsafe { SecKeychainLock(fixture.keychain.as_concrete_TypeRef()) },
+        0
+    );
+    success(&fixture.run(&["vault", "status"]));
+    let locked = fixture.run(&["vault", "status", "--verify"]);
+    assert_eq!(locked.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("Keychain locked"));
+    fixture
+        .keychain
+        .unlock(Some("agentenv-native-fixture"))
+        .unwrap();
+    success(&fixture.run(&["credential", "check", "fixture"]));
+}
+
+#[test]
 fn native_migration_preserves_an_occupied_destination_and_can_resume_after_a_lost_ack() {
     let _interaction = KEYCHAIN_INTERACTION
         .lock()
@@ -342,7 +395,7 @@ fn credential_remove_deletes_the_native_item_through_the_helper() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(
         status["helper"]["details"]["revision"],
-        agentenv::macos::CREATE_REVISION
+        agentenv::macos::VAULT_REVISION
     );
 
     success(&fixture.store("native-remove-value", false));
@@ -521,4 +574,155 @@ fn system_unlock_resumes_read_and_cancellation_remains_explicit() {
             );
         }
     }
+}
+
+#[test]
+fn native_privileged_helper_isolates_keys_and_reuses_only_the_sudo_grant() {
+    verify_privileged_helper(false);
+}
+
+#[test]
+#[ignore = "requires Touch ID and a separate system identity confirmation using a disposable keychain"]
+fn touch_id_and_backup_confirmation_on_disposable_vault() {
+    verify_privileged_helper(true);
+}
+
+fn verify_privileged_helper(interactive: bool) {
+    use agentenv::config::{CredentialDef, CredentialUsage, Provider};
+    use agentenv::credential::resolver::{resolve_detailed, ResolutionStage, ResolveError};
+    use agentenv::credential::vault::VaultError;
+    let _interaction = KEYCHAIN_INTERACTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+    let fixture = Fixture::new();
+    success(&fixture.setup(false));
+    success(&fixture.store("synthetic-native-privilege", false));
+    success(&fixture.run(&["unset", "token"]));
+    success(&fixture.run(&["credential", "update", "fixture", "--usage", "sudo"]));
+    let verified = |args: &[&str]| {
+        let out = fixture
+            .command(args)
+            .env("AGENTENV_TEST_VAULT_AUTH", "allow")
+            .output()
+            .unwrap();
+        success(&out);
+        out
+    };
+    let cmd = ["vault", "migrate", "--all"];
+    let denied = fixture.run(&cmd);
+    assert_eq!(denied.status.code(), Some(4));
+    verified(&cmd);
+    let status = || {
+        let out = fixture.run(&["vault", "status", "--verify", "--json"]);
+        success(&out);
+        let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(data["privileged_items"], 1);
+        data["authorization_remaining_seconds"].as_u64().unwrap()
+    };
+    assert_eq!(status(), 0);
+    let definition = CredentialDef {
+        name: "fixture".into(),
+        description: "Test native privileged delivery.".into(),
+        provider: Provider::Vault {
+            slot: "fixture".into(),
+        },
+        usages: vec![CredentialUsage::Sudo],
+        policy: Default::default(),
+        inject_as: None,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let resolve = |permit: bool| {
+        let wrapper = fixture.directory.path().join("privileged-resolver");
+        let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\"'\"'"));
+        let verification = match (interactive, permit) {
+            (true, true) => "unset AGENTENV_TEST_KEYCHAIN_NO_UI AGENTENV_TEST_VAULT_AUTH",
+            (false, true) => "export AGENTENV_TEST_KEYCHAIN_NO_UI=1 AGENTENV_TEST_VAULT_AUTH=allow",
+            (_, false) => "export AGENTENV_TEST_KEYCHAIN_NO_UI=1 AGENTENV_TEST_VAULT_AUTH=deny",
+        };
+        fs::write(&wrapper, format!(
+            "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nexport AGENTENV_TEST_NATIVE_KEYCHAIN={}\n{verification}\nexec {} \"$@\"\n",
+            quoted(fixture.directory.path()),quoted(&fixture.directory.path().join("data")),
+            quoted(&fixture.keychain_path),quoted(&fixture.binary)
+        )).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        runtime.block_on(resolve_detailed(
+            &wrapper,
+            &definition,
+            ResolutionStage::Sudo,
+            255,
+            std::time::Duration::from_secs(if interactive { 240 } else { 15 }),
+        ))
+    };
+    assert_eq!(
+        resolve(false).unwrap_err(),
+        ResolveError::Vault(VaultError::IdentityUnavailable)
+    );
+    assert_eq!(status(), 0);
+    if interactive {
+        println!("Confirm the 24-hour grant for the disposable vault with Touch ID.");
+    }
+    resolve(true).unwrap();
+    assert!((86_300..=86_400).contains(&status()));
+    resolve(false).unwrap();
+    if interactive {
+        println!("A separate process reused the grant. Confirm the disposable vault backup.");
+        let file = fixture.directory.path().join("test.aev");
+        let mut child = fixture
+            .command(&[
+                "vault",
+                "backup",
+                file.to_str().unwrap(),
+                "--passphrase-stdin",
+            ])
+            .env_remove("AGENTENV_TEST_KEYCHAIN_NO_UI")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"synthetic-backup-only")
+            .unwrap();
+        success(&child.wait_with_output().unwrap());
+        assert!(file.is_file());
+        success(&fixture.run(&["vault", "lock"]));
+        assert_eq!(status(), 0);
+        return;
+    }
+    // Only the disposable Keychain is locked. Its independent lock can
+    // prevent access without ending the existing biometric authorization.
+    let mut store = fixture.keychain.clone();
+    // SAFETY: store owns a reference to this fixture's temporary Keychain.
+    assert_eq!(unsafe { SecKeychainLock(store.as_concrete_TypeRef()) }, 0);
+    assert!(
+        matches!(resolve(false), Err(ResolveError::Keychain(failure)) if failure.locked == Some(true))
+    );
+    store.unlock(Some("agentenv-native-fixture")).unwrap();
+    assert!((86_300..=86_400).contains(&status()));
+    resolve(false).unwrap();
+    let denied = fixture.run(&["vault", "rotate-key"]);
+    assert_eq!(
+        denied.status.code(),
+        Some(4),
+        "sudo approval cannot authorize rotation"
+    );
+    success(&fixture.run(&["vault", "lock"]));
+    assert_eq!(status(), 0);
+    assert!(resolve(false).is_err());
+    resolve(true).unwrap();
+    let rotated = verified(&["vault", "rotate-key", "--json"]);
+    let change: serde_json::Value = serde_json::from_slice(&rotated.stdout).unwrap();
+    assert_eq!(status(), 0);
+    assert!(resolve(false).is_err());
+    verified(&[
+        "vault",
+        "retire-key",
+        change["previous"].as_str().unwrap(),
+        "--yes",
+    ]);
+    success(&fixture.run(&["credential", "check", "fixture"]));
 }

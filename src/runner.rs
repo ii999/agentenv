@@ -16,7 +16,7 @@ use crate::config::validate::{resolve_in_entry, walk_entry_references};
 use crate::config::{
     Config, CredentialDef, CredentialRef, CredentialUsage, Profile, REFERENCE_PREFIX,
 };
-use crate::credential::{check_lifetime, issue, Secret};
+use crate::credential::{check_lifetime, ResolutionSession, Secret};
 use crate::error::AppError;
 use crate::path::render_segments;
 use crate::path::{single_entry_name, Segments};
@@ -367,19 +367,21 @@ impl<'a> InjectionPlan<'a> {
         };
 
         let mut resolved = Vec::<(String, Secret)>::new();
+        let session = ResolutionSession::default();
         for definition in self.definitions() {
             if !resolved.iter().any(|(known, _)| *known == definition.name) {
-                let resolve = if self
+                let value = if self
                     .stdin
                     .is_some_and(|stdin| stdin.name == definition.name)
                 {
-                    crate::credential::inspect
+                    session.inspect(definition, minimum)?
                 } else {
-                    issue
+                    session.issue(definition, minimum)?
                 };
-                resolved.push((definition.name.clone(), resolve(definition, minimum)?));
+                resolved.push((definition.name.clone(), value));
             }
         }
+        drop(session);
         for (_, value) in &resolved {
             check_lifetime(value.expires_at(), minimum).map_err(AppError::Lifetime)?;
         }

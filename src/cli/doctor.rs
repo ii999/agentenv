@@ -1,7 +1,7 @@
 //! Diagnostics for the active configuration, with explicit opt-in to provider access.
 
 use agentenv::config::{Config, CredentialDef, Profile, Provider};
-use agentenv::credential::{inspect, shallow_status, timestamp, Status};
+use agentenv::credential::{shallow_status, timestamp, ResolutionSession, Status};
 use agentenv::error::AppError;
 use agentenv::path::single_entry_name;
 use agentenv::project::ProjectContext;
@@ -29,6 +29,7 @@ pub struct DoctorArgs {
 
 #[derive(Default)]
 struct Report {
+    session: ResolutionSession,
     status: i32,
     checks: Vec<Check>,
 }
@@ -72,13 +73,12 @@ impl Report {
     ) {
         let name = &def.name;
         if resolve {
-            match inspect(def, None) {
-                Ok(value) => self.add(
+            match self.session.check(def, None, false) {
+                Ok(expiry) => self.add(
                     "credential",
                     name,
                     "available",
-                    value
-                        .expires_at()
+                    expiry
                         .map(|t| format!("available until {}", timestamp(t)))
                         .unwrap_or_else(|| "provider returned a value".into()),
                     0,

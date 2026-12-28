@@ -2,7 +2,7 @@
 //!
 //! Status is computed from credential metadata alone: environment presence
 //! for `env` (empty values count as unset), a constant `configured` for
-//! `keychain` (no store read), and executable discovery for `command` (no
+//! `keychain` and `vault` (no store read), and executable discovery for `command` (no
 //! process launch). Executability means direct-launch semantics: any execute
 //! bit on Unix; `.exe`/`.com` extensions on Windows, where
 //! interpreter-dependent extensions (`.bat`, `.cmd`, `.ps1`) are not
@@ -20,7 +20,7 @@ pub enum Status {
     Available,
     /// `env` provider: the variable is unset (or empty).
     NotSet,
-    /// `keychain` provider, or `command` with a discoverable executable.
+    /// A managed store, or a command with a discoverable executable.
     Configured,
     /// `command` provider: `argv[0]` is not an executable file.
     CommandMissing,
@@ -65,6 +65,7 @@ pub fn shallow_status(credential: &CredentialDef, env: &impl Fn(&str) -> Option<
     match &credential.provider {
         Provider::Env { name } => env_status(name, env),
         Provider::Keychain { .. } => keychain_status(),
+        Provider::Vault { .. } => Status::Configured,
         Provider::Command { argv } => {
             let program = argv.first().map(String::as_str).unwrap_or_default();
             command_status(program, env)

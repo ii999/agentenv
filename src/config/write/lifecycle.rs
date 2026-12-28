@@ -47,7 +47,7 @@ impl PolicyEdit {
 }
 
 impl ExpiryEdit {
-    fn apply(self, table: &mut dyn TableLike) {
+    pub(super) fn apply(self, table: &mut dyn TableLike) {
         match self {
             Self::Preserve => (),
             Self::Clear => {
@@ -61,7 +61,7 @@ impl ExpiryEdit {
 }
 
 impl LoadedDocument {
-    fn credential(&self, name: &str) -> Result<&CredentialDef, AppError> {
+    pub(super) fn credential(&self, name: &str) -> Result<&CredentialDef, AppError> {
         self.config.credential(name).ok_or_else(|| {
             AppError::NotFound(format!(
                 "credential '{name}' is not defined. Run 'agentenv credential list'"
@@ -84,7 +84,12 @@ pub fn rename(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<String, AppError> {
     let mut loaded = LoadedDocument::load(env)?;
-    loaded.credential(name)?;
+    if matches!(loaded.credential(name)?.provider, Provider::Vault { .. }) {
+        let definition = loaded.definition_mut(name);
+        if !definition.contains_key("slot") {
+            definition.insert("slot", string_item(name));
+        }
+    }
     if !is_valid_credential_name(new) || loaded.config.credential(new).is_some() {
         return Err(AppError::Usage(
             "choose an unused credential name containing only ASCII letters, digits, '-' or '_'"
@@ -188,14 +193,23 @@ pub fn migrate(
         ));
     }
     let table = loaded.definition_mut(name);
-    for key in ["name", "argv", "output"] {
+    for key in ["name", "argv", "output", "slot"] {
         table.remove(key);
     }
     table.insert("provider", string_item("keychain"));
     table.insert("service", string_item(service));
     table.insert("account", string_item(account));
     loaded.validated_text()?;
-    let value = inspect(&source, None)?;
+    let value = if let Provider::Vault { slot } = &source.provider {
+        check_lifetime(source.policy.expires_at, None).map_err(AppError::Lifetime)?;
+        let value = crate::credential::vault::export(slot, source.privileged())?
+            .with_cutoff(source.policy.expires_at);
+        crate::credential::validate_uses(&source, &value)?;
+        check_lifetime(value.expires_at(), None).map_err(AppError::Lifetime)?;
+        value
+    } else {
+        inspect(&source, None)?
+    };
     if let Some(expiration) = value.expires_at() {
         ExpiryEdit::Set(expiration).apply(loaded.definition_mut(name));
     }
@@ -263,7 +277,10 @@ impl Rotation {
     ) -> Result<Self, AppError> {
         let mut loaded = LoadedDocument::load(env)?;
         let def = loaded.credential(name)?;
-        if !matches!(def.provider, Provider::Keychain { .. }) {
+        if !matches!(
+            def.provider,
+            Provider::Keychain { .. } | Provider::Vault { .. }
+        ) {
             return Err(AppError::Usage("rotate externally managed values at their source. Run 'credential check' to verify availability".into()));
         }
         let aliases = loaded.config.sharing_store(def);

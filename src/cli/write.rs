@@ -16,7 +16,8 @@ use config_write::lifecycle::{self, ExpiryEdit, PolicyEdit};
 
 use super::{
     trusted_project_pin, Command, CredentialAddArgs, CredentialArgs, CredentialCommand,
-    CredentialRemoveArgs, CredentialUsageArg, Invocation, Output, ProviderKind, ValueType,
+    CredentialRemoveArgs, CredentialUsageArg, Invocation, Output, ProviderKind, StorageKind,
+    ValueType,
 };
 
 /// Runs a config-write command (`set`, `unset`, `init`, `credential add`).
@@ -137,9 +138,30 @@ pub(super) fn execute(
                     name,
                     service,
                     account,
-                    ..
+                    to,
                 },
-        }) => lifecycle::migrate(&name, &service, account.as_deref().unwrap_or(&name), env)?,
+        }) => match to {
+            StorageKind::Keychain => lifecycle::migrate(
+                &name,
+                service.as_deref().unwrap_or("agentenv"),
+                account.as_deref().unwrap_or(&name),
+                env,
+            )?,
+            StorageKind::Vault => {
+                if service.is_some() || account.is_some() {
+                    return Err(AppError::Usage(
+                        "--service and --account apply only to --to keychain".into(),
+                    ));
+                }
+                config_write::vault::migrate(
+                    &config_write::vault::Selection::single(name.clone()),
+                    false,
+                    false,
+                    env,
+                )?;
+                format!("Credential '{name}' now uses the encrypted vault. The original source was retained.\n")
+            }
+        },
         _ => unreachable!("write::execute handles only write commands"),
     };
     Ok(Output {
@@ -161,39 +183,35 @@ fn credential_remove(
     let prepared = config_write::prepare_credential_remove(&args.name, env)?;
     let definition = prepared.definition().clone();
     let name = &definition.name;
-    let Provider::Keychain { service, account } = &definition.provider else {
-        if args.delete_stored {
-            // Reuses the provider refusal so both paths phrase it the same way.
-            credential::delete_stored(&definition)?;
+    let (kind, selector) = match &definition.provider {
+        Provider::Keychain { service, account } => (
+            "keychain",
+            format!("service '{service}' and account '{account}'"),
+        ),
+        Provider::Vault { slot } => ("vault", format!("slot '{slot}'")),
+        _ => {
+            if args.delete_stored {
+                credential::delete_stored(&definition)?;
+            }
+            return prepared.commit();
         }
-        return prepared.commit();
     };
+    let kept = format!("The {kind} value for {selector} was kept.");
     if !args.delete_stored {
-        let mut message = prepared.commit()?;
-        message.push_str(&format!(
-            "The keychain value for service '{service}' and account '{account}' was kept.\n"
-        ));
-        return Ok(message);
+        return Ok(format!("{}{kept}\n", prepared.commit()?));
     }
     let sharing = prepared.credentials_sharing_store();
     if !sharing.is_empty() {
         return Err(AppError::Usage(format!(
-            "credential '{name}' shares its keychain item (service '{service}', account \
-             '{account}') with {}; drop --delete-stored to remove only the definition",
-            sharing
-                .iter()
-                .map(|other| format!("'{other}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "credential '{name}' shares its {kind} item ({selector}) with {}. Drop --delete-stored to remove only the definition",
+            sharing.iter().map(|other| format!("'{other}'")).collect::<Vec<_>>().join(", ")
         )));
     }
     if !args.yes {
-        confirm_stored_deletion(name, service, account)?;
+        confirm_stored_deletion(name, kind, &selector)?;
     }
     let published = prepared.publish()?;
     let removed = published.message();
-    let kept =
-        format!("The keychain value for service '{service}' and account '{account}' was kept.");
     // Another writer may have added a definition for the same item after the
     // removal was written; its value must survive.
     if !published.is_current()? {
@@ -206,12 +224,8 @@ fn credential_remove(
     match credential::delete_stored(&definition) {
         Ok(deletion) => {
             let stored = match deletion {
-                StoredDeletion::Deleted => format!(
-                    "Deleted the keychain value for service '{service}' and account '{account}'.\n"
-                ),
-                StoredDeletion::Absent => format!(
-                    "No keychain value was stored for service '{service}' and account '{account}'.\n"
-                ),
+                StoredDeletion::Deleted => format!("Deleted the {kind} value for {selector}.\n"),
+                StoredDeletion::Absent => format!("No {kind} value was stored for {selector}.\n"),
             };
             Ok(format!("{stored}{removed}"))
         }
@@ -239,18 +253,17 @@ fn deletion_unconfirmed(error: &AppError) -> bool {
 
 /// Asks at the terminal before an irreversible deletion. Without a terminal
 /// the caller must pass `--yes`.
-fn confirm_stored_deletion(name: &str, service: &str, account: &str) -> Result<(), AppError> {
+fn confirm_stored_deletion(name: &str, kind: &str, selector: &str) -> Result<(), AppError> {
     if !io::stdin().is_terminal() {
         return Err(AppError::Usage(format!(
-            "--delete-stored permanently deletes the keychain value of credential '{name}'; \
+            "--delete-stored permanently deletes the {kind} value of credential '{name}'; \
              run the command at a terminal to confirm, or add --yes"
         )));
     }
     let mut stderr = io::stderr();
     let _ = write!(
         stderr,
-        "Delete the keychain value of credential '{name}' (service '{service}', account \
-         '{account}')? This cannot be undone. Type 'yes' to continue: "
+        "Delete the {kind} value of credential '{name}' ({selector})? This cannot be undone. Type 'yes' to continue: "
     );
     let _ = stderr.flush();
     let mut answer = String::new();
@@ -280,6 +293,7 @@ fn credential_add_request(args: CredentialAddArgs) -> Result<CredentialAddReques
         env_var,
         service,
         account,
+        slot,
         argv,
     } = args;
     let missing = |flag: &str, provider: &str| {
@@ -292,7 +306,18 @@ fn credential_add_request(args: CredentialAddArgs) -> Result<CredentialAddReques
             "--{flag} does not apply to the {provider} provider; drop --{flag} and retry"
         ))
     };
+    if slot.is_some() && !matches!(provider, ProviderKind::Vault) {
+        return Err(AppError::Usage("--slot requires --provider vault".into()));
+    }
     let spec = match provider {
+        ProviderKind::Vault => {
+            if env_var.is_some() || service.is_some() || account.is_some() || !argv.is_empty() {
+                return Err(AppError::Usage(
+                    "vault credentials use --slot instead of external provider options".into(),
+                ));
+            }
+            ProviderSpec::Vault { slot }
+        }
         ProviderKind::Env => {
             if service.is_some() {
                 return Err(mismatched("service", "env"));

@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Store credentials in a local encrypted vault with independent keys for
+  ordinary values and privileged sudo or SSH passwords. The first privileged
+  use requires Touch ID on macOS or a Windows identity check. A shared
+  authorization lasts 24 hours across lock and sleep. Revoke it with
+  `agentenv vault lock`.
+- Check Windows verification with `agentenv vault preflight`. Windows 11
+  prefers Windows Hello. Windows 10 and machines without an available
+  Hello device can verify the current Windows account through Windows
+  sign-in. Verification works independently of the console on an active
+  desktop. New vault keys use machine-local storage for the current user.
+- Preview and migrate selected keychain items, check bindings and optionally
+  remove matching originals. Upgrade a version 1 vault with
+  `agentenv vault upgrade`. Existing providers stay in place until migration.
+- Create portable encrypted backups with fresh identity confirmation for
+  each backup or export. Restore with new keys and preserve domain labels.
+- Rotate master keys with `agentenv vault rotate-key`. The previous encrypted
+  file and keys stay available until explicit key retirement. On macOS,
+  privileged operations and vault administration require helper revision 4.
+  Use `agentenv keychain setup --replace-helper` to upgrade an older helper.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added

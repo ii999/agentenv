@@ -16,6 +16,7 @@ mod signals;
 mod sudo;
 mod update;
 mod validate;
+mod vault;
 mod write;
 
 #[cfg(unix)]
@@ -62,6 +63,8 @@ pub enum Command {
     Update(update::UpdateArgs),
     /// Set up macOS credential access, inspect Keychain state, or unlock it.
     Keychain(keychain::KeychainArgs),
+    /// Manage the encrypted local credential vault and portable backups.
+    Vault(vault::VaultArgs),
 }
 
 #[derive(Debug, Args)]
@@ -229,14 +232,14 @@ pub enum CredentialCommand {
         /// Only definitions without profile references.
         #[arg(long)]
         unused: bool,
-        /// Only definitions sharing a keychain item.
+        /// Only definitions sharing a keychain item or vault slot.
         #[arg(long)]
         shared: bool,
         /// Only expired credentials or those expiring in this interval (default 7d).
         #[arg(long, num_args = 0..=1, default_missing_value = "7d", value_parser = parse_duration)]
         expiring: Option<time::Duration>,
     },
-    /// Show referencing paths and shared keychain definitions across profiles.
+    /// Show referencing paths and shared stored items across profiles.
     Refs { name: String },
     /// Resolve a credential without printing its value.
     Check {
@@ -245,7 +248,7 @@ pub enum CredentialCommand {
         #[arg(long, value_parser = parse_duration)]
         min_ttl: Option<time::Duration>,
     },
-    /// Store a keychain credential through a local dialog, terminal, or stdin.
+    /// Store a keychain or vault credential through a local dialog, terminal, or stdin.
     Set {
         name: String,
         /// Select a local input interface; omitted keeps terminal/stdin detection.
@@ -254,18 +257,19 @@ pub enum CredentialCommand {
     },
     /// Rename a credential and its references in every profile.
     Rename { name: String, new_name: String },
-    /// Copy the value into an unused keychain item, retaining the source.
+    /// Copy a credential into the vault or platform keychain, retaining its source.
     Migrate {
         name: String,
-        #[arg(long, value_parser = ["keychain"])]
-        to: String,
-        #[arg(long, default_value = "agentenv")]
-        service: String,
+        #[arg(long, value_enum)]
+        to: StorageKind,
+        /// Keychain service. Defaults to agentenv.
+        #[arg(long)]
+        service: Option<String>,
         /// Defaults to the credential name.
         #[arg(long)]
         account: Option<String>,
     },
-    /// Store a replacement keychain value and optionally renew the expiration.
+    /// Store a replacement value and optionally renew its expiration.
     Rotate {
         name: String,
         #[arg(long, value_enum)]
@@ -319,7 +323,7 @@ pub struct CredentialUpdateArgs {
 #[derive(Debug, Args)]
 pub struct CredentialRemoveArgs {
     pub name: String,
-    /// Also delete the keychain value this definition reads. Cannot be undone.
+    /// Also delete the stored value this definition reads. Cannot be undone.
     #[arg(long)]
     pub delete_stored: bool,
     /// Confirm --delete-stored without a terminal prompt.
@@ -382,9 +386,18 @@ pub struct CredentialAddArgs {
     /// keychain provider: the credential-store account.
     #[arg(long, value_name = "ACCOUNT")]
     pub account: Option<String>,
+    /// Vault slot. Defaults to the credential name.
+    #[arg(long)]
+    pub slot: Option<String>,
     /// command provider: one argv element per flag, in order.
     #[arg(long = "argv", value_name = "ARG")]
     pub argv: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum StorageKind {
+    Keychain,
+    Vault,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -393,6 +406,8 @@ pub enum ProviderKind {
     Env,
     /// Read the platform credential store.
     Keychain,
+    /// Read an item from the local encrypted vault.
+    Vault,
     /// Run an external command; its stdout supplies the value.
     Command,
 }
@@ -436,6 +451,9 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
     }
     if let Command::Update(args) = invocation.command {
         return update::execute(args, invocation.json, &env);
+    }
+    if let Command::Vault(args) = invocation.command {
+        return vault::execute(args, invocation.json, &env);
     }
     if let Command::Keychain(args) = invocation.command {
         return keychain::execute(args, invocation.json);
@@ -713,7 +731,7 @@ pub fn execute(invocation: Invocation) -> Result<Output, AppError> {
             };
             fill::execute(&config, profile, *args, invocation.json)
         }
-        Command::Project(_) | Command::Update(_) | Command::Keychain(_) => {
+        Command::Project(_) | Command::Update(_) | Command::Keychain(_) | Command::Vault(_) => {
             unreachable!("project and update commands return before loading the configuration")
         }
     }

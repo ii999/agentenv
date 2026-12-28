@@ -1115,6 +1115,21 @@ fn validate_credentials(
             validate_credential(name, definition, violations)
         })
         .collect();
+    let mut domains = BTreeMap::new();
+    for definition in decoded.iter().flatten() {
+        if let Provider::Vault { slot } = &definition.provider {
+            if domains
+                .insert(slot, definition.privileged())
+                .is_some_and(|known| known != definition.privileged())
+            {
+                violation(
+                    violations,
+                    format!("credentials.{}.slot", definition.name),
+                    "ordinary and privileged credentials cannot share a vault slot".into(),
+                );
+            }
+        }
+    }
     decoded.into_iter().collect()
 }
 
@@ -1123,6 +1138,7 @@ fn validate_credentials(
 enum ProviderKind {
     Env,
     Keychain,
+    Vault,
     Command,
 }
 
@@ -1131,6 +1147,7 @@ impl ProviderKind {
         match token {
             "env" => Some(Self::Env),
             "keychain" => Some(Self::Keychain),
+            "vault" => Some(Self::Vault),
             "command" => Some(Self::Command),
             _ => None,
         }
@@ -1155,6 +1172,15 @@ impl ProviderKind {
                 "provider",
                 "service",
                 "account",
+                "fill",
+                "expires_at",
+            ],
+            Self::Vault => &[
+                "description",
+                "inject_as",
+                "usages",
+                "provider",
+                "slot",
                 "fill",
                 "expires_at",
             ],
@@ -1247,7 +1273,7 @@ fn validate_credential(
                     path: format!("{path}.provider"),
                     message: format!(
                         "provider '{provider}' is not supported; expected one of: env, keychain, \
-                         command"
+                         command, vault"
                     ),
                 });
             }
@@ -1256,7 +1282,7 @@ fn validate_credential(
         Some(_) => {
             violations.push(Violation {
                 path: format!("{path}.provider"),
-                message: "provider must be one of: env, keychain, command".to_owned(),
+                message: "provider must be one of: env, keychain, command, vault".to_owned(),
             });
             None
         }
@@ -1265,7 +1291,7 @@ fn validate_credential(
                 path: format!("{path}.provider"),
                 message: format!(
                     "credential '{name}' requires a provider; expected one of: env, keychain, \
-                     command"
+                     command, vault"
                 ),
             });
             None
@@ -1357,10 +1383,31 @@ fn validate_provider_fields(
                         None
                     }
                 });
-            Some(Provider::Keychain {
-                service: service?,
-                account: account?,
-            })
+            let (service, account) = (service?, account?);
+            if crate::credential::vault::reserved(&service, &account) {
+                violation(
+                    violations,
+                    format!("{path}.service"),
+                    "this keychain namespace is reserved for vault keys".into(),
+                );
+                return None;
+            }
+            Some(Provider::Keychain { service, account })
+        }
+        ProviderKind::Vault => {
+            let slot = match definition.get("slot") {
+                None => name.to_owned(),
+                Some(Value::String(slot)) if is_valid_credential_name(slot) => slot.clone(),
+                _ => {
+                    violation(
+                        violations,
+                        format!("{path}.slot"),
+                        "a vault slot must contain only ASCII letters, digits, '-' or '_'".into(),
+                    );
+                    return None;
+                }
+            };
+            Some(Provider::Vault { slot })
         }
         ProviderKind::Command => {
             let message = match definition.get("argv") {
@@ -1665,7 +1712,7 @@ inject_as = "OPENAI_API_KEY"
     fn three_independent_violations_are_all_reported() {
         // AC-002.4.
         assert_violations(
-            "version = 1\ndefault_profile = \"work\"\n\n[profiles.work]\ndescription = \"d\"\n\n[profiles.work.llm]\nendpoint = \"x\"\ninject = \"x\"\n\n[credentials.c]\ndescription = \"d\"\nprovider = \"vault\"\nname = \"X\"\ninject_as = \"X\"\n",
+            "version = 1\ndefault_profile = \"work\"\n\n[profiles.work]\ndescription = \"d\"\n\n[profiles.work.llm]\nendpoint = \"x\"\ninject = \"x\"\n\n[credentials.c]\ndescription = \"d\"\nprovider = \"unknown-provider\"\nname = \"X\"\ninject_as = \"X\"\n",
             &[
                 ("profiles.work.llm.description", "description"),
                 ("profiles.work.llm.inject", "inject must be a table"),
