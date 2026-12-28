@@ -2,7 +2,7 @@
 //! even when the CLI was launched through a pseudoconsole or without a console.
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_FAILED, WPARAM};
@@ -199,7 +199,10 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn show(text: &str, sign_in: bool) -> Result<Self, VaultError> {
+    pub(super) fn show(text: &str, sign_in: bool, deadline: Instant) -> Result<Self, VaultError> {
+        if Instant::now() >= deadline {
+            return Err(VaultError::IdentityTimeout);
+        }
         let template = Template::new(sign_in);
         let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
         // SAFETY: the aligned template, all inline controls and text live
@@ -215,10 +218,7 @@ impl Owner {
             if handle.is_null() {
                 return Err(VaultError::DesktopUnavailable);
             }
-            let owner = Self {
-                handle,
-                deadline: Instant::now() + Duration::from_secs(285),
-            };
+            let owner = Self { handle, deadline };
             if SetWindowTextW(handle, w!("agentenv vault")) == 0
                 || SetDlgItemTextW(handle, MESSAGE, wide.as_ptr()) == 0
                 || SetDlgItemTextW(handle, IDCANCEL, w!("Cancel")) == 0

@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 
 use windows::core::{w, HSTRING, PCWSTR, PSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, LUID};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, LUID};
 use windows::Win32::Security::Authentication::Identity::{
     LsaConnectUntrusted, LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser, LSA_STRING,
     SECURITY_LOGON_TYPE,
@@ -21,7 +21,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Com::CoTaskMemFree;
 use zeroize::Zeroize;
 
-use super::{process_token, VaultError};
+use super::{desktop, process_token, VaultError};
 
 struct Authority(HANDLE);
 
@@ -114,13 +114,13 @@ pub(super) fn available() -> bool {
     Authority::connect().is_ok() && current_user().is_ok()
 }
 
-pub(super) fn verify(owner: HWND, reason: &str) -> Result<(), VaultError> {
+pub(super) fn verify(owner: &desktop::Owner, reason: &str) -> Result<(), VaultError> {
     let expected = current_user()?;
     let authority = Authority::connect()?;
     let message = HSTRING::from(reason);
     let info = CREDUI_INFOW {
         cbSize: size_of::<CREDUI_INFOW>() as u32,
-        hwndParent: owner,
+        hwndParent: owner.hwnd(),
         pszCaptionText: w!("Verify with Windows sign-in for agentenv"),
         pszMessageText: PCWSTR(message.as_ptr()),
         ..Default::default()
@@ -147,6 +147,8 @@ pub(super) fn verify(owner: HWND, reason: &str) -> Result<(), VaultError> {
     if outcome != 0 || request.data.is_null() || request.size == 0 {
         return Err(VaultError::AccountUnavailable);
     }
+    // A late response may only be discarded and wiped.
+    owner.check()?;
     let user = authenticate(&authority, request)?;
     expected.require_same(&user)
 }
@@ -211,6 +213,9 @@ fn authenticate(authority: &Authority, request: Serialization) -> Result<Box<Use
     unsafe { CloseHandle(token) }.map_err(|_| VaultError::AccountUnavailable)?;
     user
 }
+
+#[cfg(test)]
+mod hosted;
 
 #[cfg(test)]
 mod tests {

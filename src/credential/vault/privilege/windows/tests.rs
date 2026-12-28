@@ -9,23 +9,35 @@ use crate::credential::{
 use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-static ANSWERS: OnceLock<Mutex<VecDeque<(Purpose, bool)>>> = OnceLock::new();
+enum Decision {
+    Allow,
+    Cancel,
+    Wait(mpsc::Receiver<()>),
+}
+
+static ANSWERS: OnceLock<Mutex<VecDeque<(Purpose, Decision)>>> = OnceLock::new();
 
 pub(super) fn consent(purpose: Purpose) -> Option<Result<(), AppError>> {
-    let (request, accept) = ANSWERS
+    let (request, decision) = ANSWERS
         .get()?
         .lock()
         .unwrap()
         .pop_front()
         .expect("unexpected challenge");
     assert_eq!(purpose, request);
-    Some(if accept {
-        Ok(())
-    } else {
-        Err(VaultError::Cancelled.into())
+    Some(match decision {
+        Decision::Allow => Ok(()),
+        Decision::Cancel => Err(VaultError::Cancelled.into()),
+        Decision::Wait(waiting) => {
+            run_until(Instant::now() + Duration::from_millis(100), move || {
+                waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .map_err(Into::into)
+        }
     })
 }
 
@@ -124,21 +136,24 @@ fn native_credential_manager_lifecycle() {
     let directory = private_directory();
     let mut keys = Keys(Vec::new());
     assert!(store::supports_local_keys());
-    ANSWERS
+    use Decision::{Allow, Cancel, Wait};
+    let (resume, waiting) = mpsc::channel();
+    assert!(ANSWERS
         .set(Mutex::new(VecDeque::from([
-            (Purpose::Initialize, true),
-            (Purpose::Edit, true),
-            (Purpose::Edit, true),
-            (Purpose::Sudo, true),
-            (Purpose::Backup, false),
-            (Purpose::Backup, true),
-            (Purpose::Rotate, true),
-            (Purpose::Sudo, false),
-            (Purpose::Retire, true),
-            (Purpose::Restore, true),
-            (Purpose::Sudo, true),
+            (Purpose::Initialize, Allow),
+            (Purpose::Edit, Allow),
+            (Purpose::Edit, Allow),
+            (Purpose::Sudo, Allow),
+            (Purpose::Backup, Cancel),
+            (Purpose::Backup, Allow),
+            (Purpose::Rotate, Wait(waiting)),
+            (Purpose::Rotate, Allow),
+            (Purpose::Sudo, Cancel),
+            (Purpose::Retire, Allow),
+            (Purpose::Restore, Allow),
+            (Purpose::Sudo, Allow),
         ])))
-        .unwrap();
+        .is_ok());
     assert!(vault::initialize().unwrap());
     let first = keys.remember();
     assert_eq!(ordinary_persistence(&first).unwrap(), "local-machine");
@@ -166,6 +181,14 @@ fn native_credential_manager_lifecycle() {
     ));
     assert!(!archive.exists());
     assert_eq!(vault::backup(&archive, phrase).unwrap(), 3);
+    // Another reader must regain the real file lock before the abandoned
+    // confirmation returns, with the original generation still active.
+    assert!(matches!(
+        vault::rotate(),
+        Err(AppError::Vault(VaultError::IdentityTimeout))
+    ));
+    assert_eq!(Vault::read().unwrap().id, first);
+    resume.send(()).unwrap();
     let change = vault::rotate().unwrap();
     let second = keys.remember();
     assert_ne!(second, first);
@@ -303,7 +326,8 @@ fn detached_owner_dialog() {
         let method = status.select().unwrap();
         let text = prompt_text(super::super::reason(Purpose::Sudo), status, method);
         let sign_in = method == VerificationMethod::WindowsSignIn;
-        let owner = desktop::Owner::show(&text, sign_in).unwrap();
+        let owner =
+            desktop::Owner::show(&text, sign_in, Instant::now() + Duration::from_secs(30)).unwrap();
         let window = owner.hwnd().0;
         let mut pid = 0;
         assert!(!owner.pump().unwrap());

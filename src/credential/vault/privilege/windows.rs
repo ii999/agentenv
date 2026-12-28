@@ -30,7 +30,7 @@ use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
 use super::engine::{Item, Moment, Platform};
-use super::windows_policy::{readiness, HelloStatus, VerificationMethod};
+use super::windows_policy::{readiness, run_until, HelloStatus, VerificationMethod};
 use super::{Id, Purpose, VaultError};
 use crate::credential::Secret;
 use crate::error::AppError;
@@ -69,21 +69,17 @@ impl Drop for Apartment {
 }
 
 fn worker<T: Send + 'static>(
-    task: impl FnOnce() -> Result<T, VaultError> + Send + 'static,
+    task: impl FnOnce(Instant) -> Result<T, VaultError> + Send + 'static,
 ) -> Result<T, VaultError> {
-    std::thread::Builder::new()
-        .name("agentenv-vault-verification".into())
-        .spawn(move || {
-            // SAFETY: this fresh thread owns the apartment until all of its
-            // verification operations and UI objects have been released.
-            unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
-                .map_err(|_| VaultError::IdentityUnavailable)?;
-            let _apartment = Apartment;
-            task()
-        })
-        .map_err(|_| VaultError::IdentityUnavailable)?
-        .join()
-        .map_err(|_| VaultError::IdentityFailed)?
+    let deadline = Instant::now() + Duration::from_secs(285);
+    run_until(deadline, move || {
+        // SAFETY: this fresh thread owns the apartment until all of its
+        // verification operations and UI objects have been released.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            .map_err(|_| VaultError::IdentityUnavailable)?;
+        let _apartment = Apartment;
+        task(deadline)
+    })
 }
 
 fn windows_build() -> Result<u32, VaultError> {
@@ -168,17 +164,17 @@ impl WindowsReadiness {
         })
     }
 
-    fn confirm(&self, reason: &str) -> Result<(), VaultError> {
+    fn confirm(&self, reason: &str, deadline: Instant) -> Result<(), VaultError> {
         let Some(method) = self.method else {
             return Err(self.reason.unwrap_or(VaultError::IdentityUnavailable));
         };
         let sign_in = method == VerificationMethod::WindowsSignIn;
         let text = prompt_text(reason, self.hello, method);
-        let window = desktop::Owner::show(&text, sign_in)?;
+        let window = desktop::Owner::show(&text, sign_in, deadline)?;
         window.wait_until_active(sign_in)?;
         match method {
             VerificationMethod::WindowsHello => verify_hello(&window, reason)?,
-            VerificationMethod::WindowsSignIn => account::verify(window.hwnd(), reason)?,
+            VerificationMethod::WindowsSignIn => account::verify(&window, reason)?,
         }
         window.check()
     }
@@ -187,11 +183,12 @@ impl WindowsReadiness {
 /// Probe system capabilities without opening a vault or starting a grant.
 /// The optional challenge exercises the same UI used for real operations.
 pub fn windows_preflight(verify: bool) -> Result<WindowsReadiness, VaultError> {
-    worker(move || {
+    worker(move |deadline| {
         let mut state = WindowsReadiness::inspect()?;
         if verify && state.reason.is_none() {
             match state.confirm(
                 "Test agentenv vault identity verification. No credentials will be released.",
+                deadline,
             ) {
                 Ok(()) => state.verified = true,
                 Err(reason) => state.reason = Some(reason),
@@ -255,7 +252,9 @@ impl Platform for Native {
         if let Some(outcome) = tests::consent(purpose) {
             return outcome;
         }
-        worker(move || WindowsReadiness::inspect()?.confirm(super::reason(purpose)))?;
+        worker(move |deadline| {
+            WindowsReadiness::inspect()?.confirm(super::reason(purpose), deadline)
+        })?;
         Ok(())
     }
 

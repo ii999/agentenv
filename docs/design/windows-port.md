@@ -74,6 +74,9 @@ completion or cancellation. A detached process can present it on the signed-in
 user's active desktop. Windows may ask the user to activate the taskbar
 window instead of bringing it forward automatically. The resolver retains
 its private named pipe and kill-on-close job and runs without a console.
+A verification request has a 285-second limit. At expiry, the command
+releases its locks and discards any late response. If the system sign-in
+window is still visible, dismiss it before starting a new request.
 A [pseudoconsole handle](https://learn.microsoft.com/en-us/windows/console/getconsolewindow)
 can refer to an invisible window and cannot establish desktop access.
 
@@ -208,6 +211,13 @@ scripts the consent decision only. The CLI tests run concurrent resolver
 processes over native pipes against an isolated file store and control
 the elapsed time to check the exact 24-hour boundary. CI also runs a detached
 window test that opens and closes only agentenv's own dialogs.
+
+On a GitHub-hosted Windows runner, a separate test creates a temporary
+standard user with a random password held in memory. Windows packs the
+credential for the authentication call. The test checks that the returned
+SID belongs to that user and that the runner rejects it for its own vault.
+The test deletes the user on exit. This covers the Windows authentication
+backend. Real credential provider prompts still require an interactive test.
 
 To test actual Windows authentication on a Windows 10 or 11 desktop, run
 the following command in a local session and complete the system prompts.

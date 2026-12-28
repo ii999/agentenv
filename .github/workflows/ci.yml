@@ -84,6 +84,14 @@ jobs:
           cargo test --features test-support --locked --lib
           credential::vault::privilege::windows::tests::detached_owner_dialog
           -- --ignored --exact --test-threads=1 --nocapture
+      - name: Verify Windows account authentication with a disposable local user
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          AGENTENV_TEST_TEMPORARY_WINDOWS_USER: "1"
+        run: >-
+          cargo test --features test-support --locked --lib
+          credential::vault::privilege::windows::account::hosted::hosted_account_verification
+          -- --ignored --exact --test-threads=1 --nocapture
       - name: Native Windows OpenSSH loopback fixture
         if: runner.os == 'Windows'
         run: |

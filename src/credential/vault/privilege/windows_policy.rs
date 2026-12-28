@@ -2,6 +2,30 @@
 //! from a challenge is final and never feeds the selector again.
 use super::VaultError;
 use serde::Serialize;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::time::Instant;
+
+/// CredUI is a synchronous system dialog. The caller owns the vault lock
+/// and the only receiver. The worker gets no vault data and cannot grant
+/// access or keep the lock alive if a provider outlasts the deadline.
+pub(super) fn run_until<T: Send + 'static>(
+    deadline: Instant,
+    verify: impl FnOnce() -> Result<T, VaultError> + Send + 'static,
+) -> Result<T, VaultError> {
+    let (send, receive) = sync_channel(1);
+    std::thread::Builder::new()
+        .name("agentenv-vault-verification".into())
+        .spawn(move || {
+            // The caller may already have timed out and dropped the channel.
+            let _ = send.send(verify());
+        })
+        .map_err(|_| VaultError::IdentityUnavailable)?;
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) if Instant::now() < deadline => result,
+        Err(RecvTimeoutError::Disconnected) => Err(VaultError::IdentityFailed),
+        _ => Err(VaultError::IdentityTimeout),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -80,6 +104,29 @@ pub(super) fn readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_system_prompt_cannot_authorize_after_timeout() {
+        use std::time::Duration;
+        let (resume, waiting) = sync_channel(1);
+        let (finished, completion) = sync_channel(1);
+        let limit = Duration::from_secs(5);
+        let result = run_until(Instant::now() + Duration::from_millis(100), move || {
+            waiting.recv_timeout(limit).unwrap();
+            finished.send(()).unwrap();
+            Ok(())
+        });
+        assert_eq!(result, Err(VaultError::IdentityTimeout));
+        resume.send(()).unwrap();
+        completion.recv_timeout(limit).unwrap();
+        // Each request must get its own response, even after a late success.
+        assert_eq!(
+            run_until(Instant::now() + limit, || Err::<(), _>(
+                VaultError::Cancelled
+            )),
+            Err(VaultError::Cancelled)
+        );
+    }
 
     #[test]
     fn sign_in_is_offered_only_when_hello_is_unavailable_before_a_challenge() {
