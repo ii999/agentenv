@@ -111,6 +111,13 @@ function Run-Fill([Windows.Forms.Control]$Control, [int]$Expected, [bool]$Change
             if ($result.backend -ne 'desktop' -or $result.effect -ne 'input-sent') { throw 'Incorrect delivery result' }
             if ($Login -and $second.Text -cne 'lab-user') { throw 'The username was not filled' }
             if ($first.Text -cne $synthetic) { throw 'The fixture did not receive the exact Unicode text' }
+        } elseif ($Expected -eq 11 -and $Login) {
+            if ($stdout -ne '' -or $stderr -notmatch 'target-changed' -or -not $button.Focused) {
+                throw 'A focus change after username entry was not reported'
+            }
+            if ($second.Text -cne 'lab-user' -or $first.TextLength -ne 0) {
+                throw 'The fixture expected only the username after focus changed'
+            }
         } else {
             if ($stdout -ne '' -or $first.Text -ne '' -or $second.Text -ne '') { throw 'A refused operation changed a fixture input' }
         }
@@ -129,6 +136,16 @@ try {
     Run-Fill $first 8 -Login
     Set-LoginFixtureConfig ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
     Run-Fill $first 0 -Login
+    # Simulate an application changing focus in response to the username.
+    $moveFocus = [EventHandler]{
+        if ($second.Text -ceq 'lab-user') { $button.Focus() | Out-Null }
+    }
+    $second.add_TextChanged($moveFocus)
+    try {
+        Run-Fill $first 11 -Login
+    } finally {
+        $second.remove_TextChanged($moveFocus)
+    }
     Set-FixtureConfig $false
     $first.UseSystemPasswordChar = $false
     $first.ReadOnly = $true
@@ -138,7 +155,7 @@ try {
     Run-Fill $first 8 $false 1
     Set-FixtureConfig $true
     Run-Fill $first 8 $true
-    Write-Output 'PASS: Unicode, password Edit, read-only, wrong control, wrong PID, focus change, executable policy, and saved login (8 cases)'
+    Write-Output 'PASS: Unicode, password Edit, read-only, wrong control, wrong PID, focus changes before and after username entry, executable policy, and saved login (9 cases)'
 } finally {
     $form.Close(); $form.Dispose()
     # Only the uniquely created, exact fixture directory is removed.

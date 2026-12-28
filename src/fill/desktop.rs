@@ -1,8 +1,7 @@
 //! Windows focused-input delivery. UI Automation runs on a dedicated MTA
 //! thread that can set a saved login's nonsecret username but never receives
-//! the credential. The
-//! one value-bearing SendInput call stays on the owning operation: dropping
-//! an expired/cancelled future cannot leave a delayed secret-typing task.
+//! the credential. The owning operation submits the single SendInput batch.
+//! Cancellation or timeout cannot leave a worker that types the password later.
 
 use super::Username;
 use std::os::windows::io::OwnedHandle;
@@ -14,8 +13,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
-    TreeScope_Descendants, UIA_EditControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_EditControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -35,7 +34,7 @@ fn fail(reason: Reason) -> FillError {
         Reason::TargetHidden => "the focused text input is offscreen",
         Reason::TargetUnfillable => "focus a writable UI Automation Edit control and release modifier keys",
         Reason::Permission => "the desktop target could not be inspected; check the interactive session and application permissions",
-        Reason::CleanupUnconfirmed => "the metadata-only accessibility worker did not stop within the cleanup deadline",
+        Reason::CleanupUnconfirmed => "the accessibility worker did not stop within the cleanup deadline",
         _ => "Windows desktop input is unavailable in this session",
     })
 }
@@ -183,6 +182,23 @@ fn inspect_login(
     Ok(())
 }
 
+/// UI Automation normally focuses the element before SetValue. The username
+/// write must leave the user's chosen password field focused. A focus change
+/// caused by the app or user is still detected by the next inspection.
+fn automation_client(login: Option<&Login>) -> windows::core::Result<IUIAutomation> {
+    // SAFETY: the inspector thread has initialized COM in the MTA and owns
+    // the client for its entire lifetime.
+    unsafe {
+        if login.is_some_and(|login| login.user.is_some()) {
+            let client: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            client.SetAutoSetFocus(false)?;
+            return Ok(client.into());
+        }
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+    }
+}
+
 struct Inspector {
     sender: Option<mpsc::Sender<Request>>,
     worker: Option<JoinHandle<()>>,
@@ -195,8 +211,8 @@ impl Inspector {
             .spawn(move || {
                 // Microsoft requires non-window-owning MTA threads for UIA calls.
                 let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let automation: Result<IUIAutomation, _> = if initialized {
-                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                let automation = if initialized {
+                    automation_client(login.as_ref())
                 } else {
                     Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                         0x80070005u32 as i32,
