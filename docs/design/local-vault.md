@@ -191,7 +191,10 @@ and refuses reparse points on the vault directory, file and lock. Cooperative
 readers take a shared lock on `.lock`. Writers take an exclusive one. An
 operation that needs the configuration lock takes it first. Writers check
 the previous ciphertext again before publication, flush a sibling private
-file and publish it atomically. A new file must have an unused path. As
+file and publish it atomically. A new file must have an unused path. A
+portable backup on a volume without exclusive rename, such as an exFAT
+drive on macOS, is written in place at that unused path. An interrupted
+write can leave a partial file there, which fails authentication. As
 with configuration writes, syncing the parent directory on Unix is best
 effort. A successful readback confirms the current file contents. It cannot
 guarantee persistence of directory changes after sudden power loss.

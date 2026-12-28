@@ -1480,8 +1480,9 @@ not invoke a provider to discover a dynamic expiration.
 
 Choose a provider according to how the credential is managed.
 
-- `vault` uses a [local encrypted file](#encrypted-local-vault) and a single
-  platform-store key. Direct and vault-backed items can coexist.
+- `vault` uses a [local encrypted file](#encrypted-local-vault). Separate
+  platform-store keys protect ordinary and privileged slots. Direct and
+  vault-backed items can coexist.
 - `keychain` uses the platform credential store: Keychain on macOS, Credential
   Manager on Windows, and a secret-service implementation such as GNOME
   Keyring or KWallet on Linux.

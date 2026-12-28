@@ -267,12 +267,108 @@ pub(super) fn write_copy(path: &Path, ciphertext: &[u8]) -> Result<(), AppError>
         .as_file()
         .sync_all()
         .map_err(|e| io_error("sync the encrypted file", e))?;
-    output
-        .persist_noclobber(&path)
-        .map_err(|e| io_error("publish the encrypted file at an unused path", e.error))?;
+    if let Err(refused) = output.persist_noclobber(&path) {
+        let publish_error = |e| io_error("publish the encrypted file at an unused path", e);
+        if !lacks_exclusive_rename(&refused.error) {
+            return Err(publish_error(refused.error));
+        }
+        write_exclusive(&path, ciphertext).map_err(publish_error)?;
+    }
     fs_atomic::sync_directory(parent);
     if fs::read(&path).map_err(|e| io_error("verify the encrypted file", e))? != ciphertext {
         return Err(VaultError::Integrity.into());
     }
     Ok(())
+}
+
+/// Removable drives formatted as FAT or exFAT, and some network volumes,
+/// support neither an exclusive rename nor the hard link used in its place.
+fn lacks_exclusive_rename(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error
+            .raw_os_error()
+            .is_some_and(|code| [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM].contains(&code))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Write in place at a path that must be unused. An interrupted write can
+/// leave a partial file, which fails authentication when it is opened.
+fn write_exclusive(path: &Path, ciphertext: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let written = file.write_all(ciphertext).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        // This call created the file, so no earlier contents can be lost.
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writing_in_place_never_replaces_an_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("backup.aev");
+        write_exclusive(&path, b"first").unwrap();
+        assert_eq!(
+            write_exclusive(&path, b"second").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+    }
+
+    /// exFAT rejects the exclusive rename that publishes files elsewhere.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates and mounts a temporary exFAT disk image"]
+    fn an_exfat_volume_accepts_a_new_file_and_keeps_an_existing_one() {
+        use std::process::Command;
+        struct Mounted(PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                let _ = Command::new("hdiutil")
+                    .args(["detach", "-quiet", "-force"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("volume.dmg");
+        let mount = directory.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        assert!(Command::new("hdiutil")
+            .args(["create", "-quiet", "-size", "20m", "-fs", "ExFAT"])
+            .args(["-volname", "AGENTENV"])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+            .args([&mount, &image])
+            .status()
+            .unwrap()
+            .success());
+        let mounted = Mounted(mount);
+        let path = mounted.0.join("backup.aev");
+        write_copy(&path, b"first").unwrap();
+        assert!(write_copy(&path, b"second").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+    }
 }
