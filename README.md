@@ -1243,9 +1243,12 @@ a challenge. Windows sign-in still enforces system policy and must return
 the same user identity. Cancellation, a busy device, a timeout or a rejected
 challenge stops the operation. No other verifier is tried after a failure.
 
-The verification window belongs to agentenv, so Windows Terminal, IDEs and
-background clients can request confirmation without a console. If Windows
-keeps another app in front, select **agentenv vault** on the taskbar.
+Windows Hello shows the purpose of the request in the system prompt.
+The agentenv window stays hidden, including for commands launched from
+an IDE or a background process. Only the Windows sign-in option opens an
+**agentenv vault** window. If it opens in the background, select it on
+the taskbar.
+
 New confirmations need a connected, unlocked, interactive desktop. Existing
 grants remain valid during lock and sleep and end at sign-out or the fixed
 24-hour deadline. A service or separate sign-in session cannot inherit one.

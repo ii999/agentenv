@@ -307,12 +307,13 @@ fn assert_text_fits(window: windows_sys::Win32::Foundation::HWND, id: i32, text:
 
 /// Exercise only application-owned windows, never an OS sign-in dialog.
 #[test]
-#[ignore = "displays the verification owner on an interactive Windows desktop"]
+#[ignore = "checks the hidden Hello owner and displays the Windows sign-in choice"]
 fn detached_owner_dialog() {
     use windows_sys::Win32::System::Console::GetConsoleWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetDlgItem, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, IDCANCEL, IDOK,
-        WM_CLOSE,
+        GetDlgItem, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+        PostMessageW, GWL_EXSTYLE, GW_CHILD, IDCANCEL, IDOK, WM_CLOSE, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
     };
     if !isolated("detached_owner_dialog", true) {
         return;
@@ -324,27 +325,38 @@ fn detached_owner_dialog() {
     assert!(!baseline.verified);
     for status in [HelloStatus::Available, HelloStatus::UnsupportedBuild] {
         let method = status.select().unwrap();
-        let text = prompt_text(super::super::reason(Purpose::Sudo), status, method);
+        let prompt = sign_in_prompt(super::super::reason(Purpose::Sudo), status, method);
         let sign_in = method == VerificationMethod::WindowsSignIn;
+        assert_eq!(prompt.is_some(), sign_in);
         let owner =
-            desktop::Owner::show(&text, sign_in, Instant::now() + Duration::from_secs(30)).unwrap();
+            desktop::Owner::new(prompt.as_deref(), Instant::now() + Duration::from_secs(30))
+                .unwrap();
         let window = owner.hwnd().0;
         let mut pid = 0;
         assert!(!owner.pump().unwrap());
-        assert_text_fits(window, desktop::MESSAGE, &text);
-        assert_text_fits(window, IDCANCEL, "Cancel");
-        if sign_in {
+        if let Some(text) = prompt {
+            assert_text_fits(window, desktop::MESSAGE, &text);
+            assert_text_fits(window, IDCANCEL, "Cancel");
             assert_text_fits(window, IDOK, "Verify with Windows sign-in");
         }
         // SAFETY: the modeless dialog and child buttons belong to this thread.
         unsafe {
             assert_ne!(GetWindowThreadProcessId(window, &mut pid), 0);
             assert_eq!(pid, std::process::id());
-            assert_ne!(IsWindowVisible(window), 0);
-            assert_ne!(IsWindowVisible(GetDlgItem(window, IDCANCEL)), 0);
-            assert_eq!(!GetDlgItem(window, IDOK).is_null(), sign_in);
+            assert_eq!(IsWindowVisible(window) != 0, sign_in);
+            let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+            assert_eq!(style & WS_EX_APPWINDOW != 0, sign_in);
+            if sign_in {
+                assert_ne!(IsWindowVisible(GetDlgItem(window, IDCANCEL)), 0);
+                assert_ne!(IsWindowVisible(GetDlgItem(window, IDOK)), 0);
+            } else {
+                assert_ne!(style & WS_EX_TOOLWINDOW, 0);
+                assert!(GetWindow(window, GW_CHILD).is_null());
+            }
             assert_ne!(PostMessageW(window, WM_CLOSE, 0, 0), 0);
         }
         assert_eq!(owner.pump(), Err(VaultError::Cancelled));
+        // SAFETY: IsWindow checks an opaque handle without dereferencing it.
+        assert_eq!(unsafe { IsWindow(window) }, 0);
     }
 }

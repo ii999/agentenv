@@ -329,8 +329,8 @@ checks desktop access, local storage and the proposed verifier. Use
 grant. Windows 11 prefers Hello. Windows 10 and machines where Hello is
 unavailable can offer **Verify with Windows sign-in** to the current
 user. Ask the user to operate the system window directly. Never ask for
-the account password or submit it yourself. A detached process can show
-the window on the user's active desktop. If it stays in the background,
+the account password or submit it yourself. Windows Hello shows only the
+system prompt. If the separate Windows sign-in choice opens in the background,
 direct the user to the agentenv vault taskbar button. Stop on denial,
 cancellation or an unavailable verifier. Do not retry through a different
 account. New keys stay on this machine. If verified status reports earlier

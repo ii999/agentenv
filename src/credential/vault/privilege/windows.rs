@@ -168,13 +168,14 @@ impl WindowsReadiness {
         let Some(method) = self.method else {
             return Err(self.reason.unwrap_or(VaultError::IdentityUnavailable));
         };
-        let sign_in = method == VerificationMethod::WindowsSignIn;
-        let text = prompt_text(reason, self.hello, method);
-        let window = desktop::Owner::show(&text, sign_in, deadline)?;
-        window.wait_until_active(sign_in)?;
+        let prompt = sign_in_prompt(reason, self.hello, method);
+        let window = desktop::Owner::new(prompt.as_deref(), deadline)?;
         match method {
             VerificationMethod::WindowsHello => verify_hello(&window, reason)?,
-            VerificationMethod::WindowsSignIn => account::verify(&window, reason)?,
+            VerificationMethod::WindowsSignIn => {
+                window.wait_for_sign_in()?;
+                account::verify(&window, reason)?;
+            }
         }
         window.check()
     }
@@ -198,22 +199,19 @@ pub fn windows_preflight(verify: bool) -> Result<WindowsReadiness, VaultError> {
     })
 }
 
-fn prompt_text(reason: &str, hello: HelloStatus, method: VerificationMethod) -> String {
-    match method {
-        VerificationMethod::WindowsSignIn => format!(
+fn sign_in_prompt(reason: &str, hello: HelloStatus, method: VerificationMethod) -> Option<String> {
+    (method == VerificationMethod::WindowsSignIn).then(|| {
+        format!(
             "{reason}\r\n\r\n{} Confirm with the current Windows account.",
             hello.description()
-        ),
-        VerificationMethod::WindowsHello => {
-            format!("{reason}\r\n\r\nConfirm in Windows Hello to continue.")
-        }
-    }
+        )
+    })
 }
 
 fn verify_hello(owner: &desktop::Owner, reason: &str) -> Result<(), VaultError> {
     let verifier = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()
         .map_err(|_| VaultError::HelloUnavailable)?;
-    // SAFETY: this thread owns the active top-level dialog until the WinRT
+    // SAFETY: this thread owns the hidden top-level window until the WinRT
     // operation completes or is cancelled. The result type matches the API.
     let pending: IAsyncOperation<Verification> =
         unsafe { verifier.RequestVerificationForWindowAsync(owner.hwnd(), &HSTRING::from(reason)) }

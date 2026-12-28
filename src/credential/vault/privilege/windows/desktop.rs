@@ -1,5 +1,5 @@
-//! An application-owned dialog gives the Windows verifier a visible owner
-//! even when the CLI was launched through a pseudoconsole or without a console.
+//! The verifier owns a top-level window even without a console. Windows Hello
+//! supplies its own UI. Only the explicit Windows sign-in choice needs controls.
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
@@ -145,7 +145,7 @@ struct Template {
 
 impl Template {
     fn new(sign_in: bool) -> Self {
-        let height = if sign_in { 106 } else { 85 };
+        let height = 106;
         let button = height - 28;
         Self {
             dialog: DLGTEMPLATE {
@@ -153,8 +153,12 @@ impl Template {
                     | WS_CAPTION
                     | WS_SYSMENU
                     | (DS_CENTER | DS_MODALFRAME | DS_SETFONT) as u32,
-                dwExtendedStyle: WS_EX_APPWINDOW,
-                cdit: if sign_in { 3 } else { 2 },
+                dwExtendedStyle: if sign_in {
+                    WS_EX_APPWINDOW
+                } else {
+                    WS_EX_TOOLWINDOW
+                },
+                cdit: if sign_in { 3 } else { 0 },
                 cx: 270,
                 cy: height,
                 ..Default::default()
@@ -199,12 +203,11 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn show(text: &str, sign_in: bool, deadline: Instant) -> Result<Self, VaultError> {
+    pub(super) fn new(sign_in_prompt: Option<&str>, deadline: Instant) -> Result<Self, VaultError> {
         if Instant::now() >= deadline {
             return Err(VaultError::IdentityTimeout);
         }
-        let template = Template::new(sign_in);
-        let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+        let template = Template::new(sign_in_prompt.is_some());
         // SAFETY: the aligned template, all inline controls and text live
         // through creation. The callback captures no state or pointers.
         unsafe {
@@ -219,11 +222,16 @@ impl Owner {
                 return Err(VaultError::DesktopUnavailable);
             }
             let owner = Self { handle, deadline };
+            // Never show or activate the Hello owner, even briefly. The system
+            // prompt displays the operation and handles user cancellation.
+            let Some(text) = sign_in_prompt else {
+                return Ok(owner);
+            };
+            let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
             if SetWindowTextW(handle, w!("agentenv vault")) == 0
                 || SetDlgItemTextW(handle, MESSAGE, wide.as_ptr()) == 0
                 || SetDlgItemTextW(handle, IDCANCEL, w!("Cancel")) == 0
-                || (sign_in
-                    && SetDlgItemTextW(handle, IDOK, w!("Verify with Windows sign-in")) == 0)
+                || SetDlgItemTextW(handle, IDOK, w!("Verify with Windows sign-in")) == 0
             {
                 return Err(VaultError::DesktopUnavailable);
             }
@@ -288,13 +296,13 @@ impl Owner {
         Ok(selected)
     }
 
-    pub(super) fn wait_until_active(&self, sign_in: bool) -> Result<(), VaultError> {
+    pub(super) fn wait_for_sign_in(&self) -> Result<(), VaultError> {
         loop {
             let selected = self.pump()?;
             // SAFETY: compare borrowed window handles. Never pass another
             // process's foreground window as the owner of an identity request.
             let active = unsafe { GetForegroundWindow() } == self.handle;
-            if active && (!sign_in || selected) {
+            if active && selected {
                 return Ok(());
             }
         }

@@ -85,9 +85,9 @@ unlock. A new boot, a different user or an earlier clock reading cannot
 reuse the grant. A damaged record blocks delivery until it is removed with
 `vault lock`. The helper checks the remaining time again before release.
 
-On Windows, the client or resolver creates a visible window in the current
-interactive desktop and asks for Windows Hello when available. Windows 10
-and machines without an available Hello device can use Windows sign-in for
+On Windows, the client or resolver requests Windows Hello on the interactive
+desktop with a hidden owner window. On Windows 10 or when Hello is unavailable
+before the challenge, agentenv can show a window offering Windows sign-in for
 the same account. The [Windows verification policy](windows-port.md#windows-vault-verification)
 describes the preflight, SID check and refusal paths. Credential Manager
 holds both new keys on the local machine and the grant for the current

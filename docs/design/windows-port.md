@@ -68,12 +68,14 @@ Only a successful `--verify` challenge reports `verified`. An unavailable
 or declined challenge reports a reason and exits with code 4. The final
 command checks the actual vault, its bindings and remaining grant time.
 
-The CLI and resolver use a dedicated thread and a native top-level dialog.
-The dialog owns the system verification prompt and pumps messages until
-completion or cancellation. A detached process can present it on the signed-in
-user's active desktop. Windows may ask the user to activate the taskbar
-window instead of bringing it forward automatically. The resolver retains
-its private named pipe and kill-on-close job and runs without a console.
+The CLI and detached resolver create their own top-level window on a dedicated
+thread. For Windows Hello this window has no controls and stays hidden.
+The thread passes its handle and the operation description to the system
+verifier immediately and pumps messages until completion or cancellation.
+Only the Windows sign-in route shows an application window and waits for
+the user to choose **Verify with Windows sign-in** while it is in front.
+The resolver retains its private named pipe and kill-on-close job and runs
+without a console.
 A verification request has a 285-second limit. At expiry, the command
 releases its locks and discards any late response. If the system sign-in
 window is still visible, dismiss it before starting a new request.
@@ -209,8 +211,9 @@ a temporary vault, including storage scope, the logon clock, grant reuse,
 backup refusal, rotation, retirement and restoration. The unit test binary
 scripts the consent decision only. The CLI tests run concurrent resolver
 processes over native pipes against an isolated file store and control
-the elapsed time to check the exact 24-hour boundary. CI also runs a detached
-window test that opens and closes only agentenv's own dialogs.
+the elapsed time to check the exact 24-hour boundary. A detached test checks
+that the Hello owner stays hidden, the sign-in text fits its visible controls,
+and both windows close on cancellation. It never operates system UI.
 
 On a GitHub-hosted Windows runner, a separate test creates a temporary
 standard user with a random password held in memory. Windows packs the
@@ -218,6 +221,12 @@ credential for the authentication call. The test checks that the returned
 SID belongs to that user and that the runner rejects it for its own vault.
 The test deletes the user on exit. This covers the Windows authentication
 backend. Real credential provider prompts still require an interactive test.
+
+On Windows 11 with Hello available, run `agentenv vault preflight --verify --json`
+from a terminal and from a detached process. Check that only the system prompt
+appears, with no extra agentenv window or taskbar button. Confirming should
+return `verified`. Cancelling should exit with code 4, without a sign-in retry.
+Neither check should start a grant.
 
 To test actual Windows authentication on a Windows 10 or 11 desktop, run
 the following command in a local session and complete the system prompts.
