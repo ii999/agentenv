@@ -549,6 +549,7 @@ async fn resolve_value(
             definition.name, definition.name
         ))),
         Err(ResolveError::Keychain(error)) => Err(AppError::Keychain(error)),
+        Err(ResolveError::Vault(error)) => Err(AppError::Vault(error)),
     }
 }
 

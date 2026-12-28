@@ -23,7 +23,7 @@ once.
 | SSH client | macOS, Linux, and Windows (native Win32 `OpenSSH_for_Windows_`; MSYS/Cygwin SSH clients are rejected with `ssh-client-unsupported`) |
 | SSH jump routes (`ProxyJump`) | `ssh-config` publickey mode on Linux clients with `OpenSSH_10.0`; rejected on other clients (`jump-client-unsupported`) and in `password` mode (`password-route-unsupported`); `explicit` mode reads no SSH configuration and has no jump route; custom `ProxyCommand` routes are rejected in every mode (`proxy-command-unsupported`) |
 | SSH destination | macOS (`Darwin/arm64`, `Darwin/x86_64`) and Linux (`Linux/x86_64`, `Linux/aarch64` with glibc >= 2.28) with compatible `sudo` and the matching unprivileged `agentenv-sudo-helper` binary |
-| Password storage | Keychain provider and command provider with confidential resolution I/O in an isolated resolver subprocess |
+| Password storage | Keychain, vault and command providers with confidential resolution in an isolated subprocess |
 | SSH authentication | Explicit `publickey` mode or saved `password` mode through `agentenv-ssh-askpass`; `ssh-config` aliases or `explicit` connection settings |
 | Command interface | UTF-8 argv without NUL; executable and optional `--cwd` are absolute POSIX paths; stdin, stdout, and stderr carry arbitrary bytes |
 
@@ -42,10 +42,18 @@ record.
 
 ## Codebase integration and boundaries
 
-- `src/credential/mod.rs` owns provider selection across `env`, `keychain`, and
-  `command` providers, exposing ordinary resolution for `run` and confidential
+- `src/credential/mod.rs` owns provider selection across `env`, `keychain`,
+  `vault` and `command` providers, exposing ordinary resolution for `run` and confidential
   resolution (`resolve_confidential`) for authentication and fill callers.
 - `src/credential/keychain.rs` reads and writes platform credentials.
+- `src/credential/vault/` opens the [encrypted local vault](local-vault.md)
+  inside the resolver and returns only the selected value. The privileged
+  domain requires Touch ID on macOS and [Windows verification](windows-port.md#windows-vault-verification)
+  on Windows. A single
+  grant covers sudo and SSH password slots for 24 hours, including screen
+  lock and sleep. Use `agentenv vault lock` to revoke it. Checking a slot
+  cannot start a grant. Direct keychain and command providers keep their
+  existing authentication behavior.
   `src/cli/credential.rs` provides hidden local input through `credential set`
   and purpose management through `credential add` and `credential update`.
 - `src/credential/secret.rs` stores secret bytes in zeroizing memory
@@ -58,7 +66,7 @@ record.
   confidential ceiling plus overflow detection. Authentication stages preserve
   raw output bytes without stripping trailing newlines (`line_oriented = false`).
 - `src/credential/resolver.rs` and `src/credential/resolver/windows.rs` run
-  keychain and command resolution in an isolated child process invoked via
+  keychain, vault and command resolution in an isolated child process invoked via
   `--agentenv-resolver`, enforcing stage-specific usage gates (`Sudo`,
   `SshPassword`, and `Fill`), caller-owned deadlines, process-group or Job
   Object termination on cancellation, and late-reply disposal.
@@ -244,7 +252,7 @@ it:
 - Empty arrays, duplicate entries, unknown usage names, and mixing
   any non-authentication purpose with an authentication usage are rejected at configuration load
   and write.
-- Authentication credentials must use the `keychain` or `command` provider; the
+- Authentication credentials must use `keychain`, `vault` or `command`. The
   `env` provider is rejected because authentication secrets must not start in
   the inherited process environment.
 

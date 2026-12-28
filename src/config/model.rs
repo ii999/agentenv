@@ -49,6 +49,8 @@ pub enum Provider {
     /// `provider = "keychain"`: read the platform credential store by
     /// `service` and `account`.
     Keychain { service: String, account: String },
+    /// An encrypted local item. The slot survives credential renames.
+    Vault { slot: String },
     /// `provider = "command"`: run `argv` directly (no shell).
     Command { argv: Vec<String> },
 }
@@ -189,6 +191,7 @@ impl Provider {
         match self {
             Self::Env { .. } => "env",
             Self::Keychain { .. } => "keychain",
+            Self::Vault { .. } => "vault",
             Self::Command { .. } => "command",
         }
     }
@@ -212,6 +215,10 @@ pub struct CredentialDef {
 }
 
 impl CredentialDef {
+    pub fn privileged(&self) -> bool {
+        self.usages.iter().any(|usage| usage.authentication())
+    }
+
     pub fn permits(&self, usage: CredentialUsage) -> bool {
         self.usages.contains(&usage)
             || (matches!(usage, CredentialUsage::Fill | CredentialUsage::Stdin)

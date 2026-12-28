@@ -16,6 +16,7 @@
 
 pub mod lifecycle;
 pub mod setup;
+pub mod vault;
 use crate::fs_atomic::Stage;
 use lifecycle::PolicyEdit;
 use std::fs;
@@ -72,6 +73,8 @@ pub enum ProviderSpec {
     Env { var: String },
     /// `provider = "keychain"` with `service` and `account`.
     Keychain { service: String, account: String },
+    /// Omitting the slot selects a new name. Explicit slots can reuse an item.
+    Vault { slot: Option<String> },
     /// `provider = "command"` with the ordered `argv`.
     Command { argv: Vec<String> },
 }
@@ -307,6 +310,7 @@ pub fn credential_add(
         )));
     }
 
+    let mut shared_slot = None;
     let mut definition = Table::new();
     definition.insert("description", string_item(&request.description));
     match &request.provider {
@@ -318,6 +322,28 @@ pub fn credential_add(
             definition.insert("provider", string_item("keychain"));
             definition.insert("service", string_item(service));
             definition.insert("account", string_item(account));
+        }
+        ProviderSpec::Vault { slot } => {
+            let target = slot.as_deref().unwrap_or(&request.name);
+            shared_slot =
+                loaded
+                    .config
+                    .credentials
+                    .iter()
+                    .find_map(|other| match &other.provider {
+                        super::Provider::Vault { slot } if slot == target => {
+                            Some(other.name.clone())
+                        }
+                        _ => None,
+                    });
+            if slot.is_none() && shared_slot.is_some() {
+                return Err(AppError::Usage(format!(
+                    "vault slot '{}' is already bound. Specify --slot explicitly to share it or choose a different slot",
+                    request.name
+                )));
+            }
+            definition.insert("provider", string_item("vault"));
+            definition.insert("slot", string_item(target));
         }
         ProviderSpec::Command { argv } => {
             definition.insert("provider", string_item("command"));
@@ -347,10 +373,19 @@ pub fn credential_add(
     let credentials = ensure_table(loaded.document.as_table_mut(), "credentials", "credentials")?;
     credentials.insert(&request.name, Item::Table(definition));
 
-    let is_keychain = matches!(&request.provider, ProviderSpec::Keychain { .. });
     loaded.validate_and_persist()?;
     let mut message = format!("Credential '{}' added.", request.name);
-    if is_keychain {
+    if let Some(alias) = shared_slot {
+        message.push_str(&format!(
+            " It shares a vault slot with '{alias}'. Check it with 'agentenv credential check {}' before replacing the shared value.",
+            request.name
+        ));
+    } else if matches!(request.provider, ProviderSpec::Vault { .. }) {
+        message.push_str(&format!(
+            " For a new vault, run 'agentenv vault init' first. A slot may already contain a value from another configuration or a removed definition. Run 'agentenv credential check {0}' before using 'agentenv credential set {0}'.",
+            request.name
+        ));
+    } else if matches!(request.provider, ProviderSpec::Keychain { .. }) {
         message.push_str(&format!(
             " Store its value with 'agentenv credential set {}'.",
             request.name
@@ -378,11 +413,19 @@ pub fn credential_update(
         loaded.validate_and_persist()?;
         return Ok(format!("Credential '{}' policy updated.\n", request.name));
     }
+    if matches!(definition.provider, super::Provider::Vault { .. })
+        && request.usages.iter().any(|use_| use_.authentication()) != definition.privileged()
+    {
+        return Err(AppError::Usage("a vault slot cannot change security domains through a usage edit. Create a separate credential in the intended domain".into()));
+    }
     let provider = match &definition.provider {
         super::Provider::Env { name } => ProviderSpec::Env { var: name.clone() },
         super::Provider::Keychain { service, account } => ProviderSpec::Keychain {
             service: service.clone(),
             account: account.clone(),
+        },
+        super::Provider::Vault { slot } => ProviderSpec::Vault {
+            slot: Some(slot.clone()),
         },
         super::Provider::Command { argv } => ProviderSpec::Command { argv: argv.clone() },
     };

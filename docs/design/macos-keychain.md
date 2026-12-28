@@ -1,11 +1,17 @@
 # macOS Keychain access
 
+Direct credentials have independent Keychain items. The
+[encrypted local vault](local-vault.md) uses a generic password item for
+each generation's ordinary key. A separate Internet password item holds
+its privileged key when needed. A third item records the active grant.
+Credential definitions can mix direct and vault storage in one profile.
+
 ## Identity and process boundaries
 
 The macOS Keychain provider uses an on-demand `agentenv-keychain-helper`.
-The helper performs native generic-password reads and writes, lock-state
-inspection, and system unlock requests. It runs once per request and exits;
-there is no daemon, network listener, or launch agent.
+The helper performs native Keychain operations, verifies local identity
+and handles the privileged domain. Each invocation serves one operation
+and exits. It installs no daemon, network listener or launch agent.
 
 The current login-Keychain implementation supplements ordinary application
 access controls with a partition record. Self-signed executable partitions
@@ -18,7 +24,7 @@ change the process that accesses credentials.
 The private IPC endpoint is an inherited connected Unix-domain socket on file
 descriptor 3. The helper validates the socket family and peer user before
 accepting a request. Request metadata and secret payloads are framed
-separately; metadata serialization cannot serialize a `Secret`. The native
+separately. Metadata serialization cannot serialize a `Secret`. The native
 Keychain data-length boundary is retained, including Unicode and multiline
 values. Both sides validate external frames and wrap secret buffers in
 zeroizing containers. The helper receives no secret in argv, its environment,
@@ -125,6 +131,30 @@ Revision 3 adds a `create` request for migration. It calls
 recognize an earlier interrupted migration. An unconfirmed save leaves the
 original definition in place. The regular `store` request still supports
 overwriting an item when explicitly setting or rotating it.
+
+Revision 4 adds a vault operation on the same private channel. An
+ordinary vault enrollment needs revision 3 for create-only storage.
+Privileged access, identity-gated backup and export, key rotation, legacy
+upgrade, restore and key retirement require revision 4. An ordinary lookup
+continues to use the generic read request.
+
+Vault diagnostics can verify several slots from the same generation on one
+channel, returning only success, a classified failure or remaining seconds.
+An authentication request can return one validated password after Touch ID
+or a valid shared grant. Administrative requests begin with a fresh identity
+check and one purpose. Backup can read protected values for one generation.
+Export can read one value. Source comparison returns a match result, and
+rotation returns ciphertext under the new key. Other operations cannot
+reuse those confirmations. Payloads travel outside JSON. Closing the
+channel ends the operation.
+
+Privileged key and grant items use the file-based Keychain's Internet
+password class with server `vault.agentenv.invalid`, SSH protocol, port 22,
+an empty path and distinct account prefixes. The server is a local
+selector. No network request is involved. These items do not match the
+generic password operations of older signed helpers. The helper enforces
+LocalAuthentication policy as described in
+[Authorization and delivery](local-vault.md#authorization-and-delivery).
 
 Before sending a request that needs a newer revision, the client runs the
 verified installed helper's `--revision` while holding the shared

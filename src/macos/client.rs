@@ -25,7 +25,7 @@ impl Drop for Helper {
 
 fn operation_of(request: &Request) -> KeychainOperation {
     match request {
-        Request::Read { .. } => KeychainOperation::Read,
+        Request::Read { .. } | Request::Vault { .. } => KeychainOperation::Read,
         Request::Store { .. } | Request::Create { .. } => KeychainOperation::Store,
         Request::Status => KeychainOperation::Status,
         Request::Unlock => KeychainOperation::Unlock,
@@ -57,14 +57,12 @@ fn exchange(request: Request, secret: Option<&Secret>) -> Result<ReplyFrame, Key
     exchange_with(acquire()?, request, secret)
 }
 
-fn exchange_with(
-    installed: InstalledHelper,
-    request: Request,
-    secret: Option<&Secret>,
-) -> Result<ReplyFrame, KeychainFailure> {
-    let operation = operation_of(&request);
+fn launch(
+    installed: &InstalledHelper,
+    operation: KeychainOperation,
+) -> Result<(Helper, UnixStream), KeychainFailure> {
     let failed = || KeychainFailure::new(KeychainReason::Transport, operation);
-    let (mut parent, child) = UnixStream::pair().map_err(|_| failed())?;
+    let (parent, child) = UnixStream::pair().map_err(|_| failed())?;
     parent
         .set_read_timeout(Some(Duration::from_secs(300)))
         .map_err(|_| failed())?;
@@ -97,6 +95,7 @@ fn exchange_with(
         "AGENTENV_TEST_NATIVE_KEYCHAIN",
         "AGENTENV_TEST_KEYCHAIN_NO_UI",
         "AGENTENV_TEST_KEYCHAIN_DROP_STORE_REPLY",
+        "AGENTENV_TEST_VAULT_AUTH",
     ] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -113,8 +112,18 @@ fn exchange_with(
             Ok(())
         });
     }
-    let mut helper = Helper(command.spawn().map_err(|_| failed())?);
+    let helper = Helper(command.spawn().map_err(|_| failed())?);
     drop(child);
+    Ok((helper, parent))
+}
+
+fn exchange_with(
+    installed: InstalledHelper,
+    request: Request,
+    secret: Option<&Secret>,
+) -> Result<ReplyFrame, KeychainFailure> {
+    let operation = operation_of(&request);
+    let (mut helper, mut parent) = launch(&installed, operation)?;
     let incomplete = || {
         KeychainFailure::new(
             match request {
@@ -271,5 +280,63 @@ pub fn delete_fixture(service: &str, account: &str) -> Result<(), KeychainFailur
             KeychainReason::Transport,
             KeychainOperation::Store,
         )),
+    }
+}
+
+use crate::credential::vault::{privilege, VaultError};
+use crate::error::AppError;
+
+pub(crate) struct VaultChannel {
+    stream: UnixStream,
+    _child: Helper,
+    _installation: InstalledHelper,
+}
+
+impl VaultChannel {
+    pub(crate) fn connect() -> Result<Self, AppError> {
+        let installed = require_revision(protocol::VAULT_REVISION, KeychainOperation::Connect)
+            .map_err(|error| {
+                if error.reason == KeychainReason::HelperOutdated {
+                    AppError::Vault(VaultError::HelperOutdated)
+                } else {
+                    AppError::Keychain(error)
+                }
+            })?;
+        let (child, stream) =
+            launch(&installed, KeychainOperation::Connect).map_err(AppError::Keychain)?;
+        Ok(Self {
+            stream,
+            _child: child,
+            _installation: installed,
+        })
+    }
+}
+
+impl privilege::Transport for VaultChannel {
+    fn call(
+        &mut self,
+        request: privilege::Command,
+        input: Option<&Secret>,
+    ) -> Result<privilege::Response, AppError> {
+        let failed = |_| {
+            AppError::Keychain(KeychainFailure::new(
+                KeychainReason::Transport,
+                KeychainOperation::Connect,
+            ))
+        };
+        protocol::write_request(&mut self.stream, &Request::Vault { request }, input)
+            .map_err(failed)?;
+        let response = protocol::read_reply(&mut self.stream).map_err(failed)?;
+        match response.metadata {
+            Reply::VaultDone => Ok(privilege::Response::Done),
+            Reply::VaultCompared { same } => Ok(privilege::Response::Compared(same)),
+            Reply::Read => Ok(privilege::Response::Value(
+                response.secret.ok_or(VaultError::Denied)?,
+            )),
+            Reply::VaultRemaining { seconds } => Ok(privilege::Response::Remaining(seconds)),
+            Reply::VaultFailed { error } => Err(error.into()),
+            Reply::Failed { error } => Err(AppError::Keychain(error)),
+            _ => Err(VaultError::Denied.into()),
+        }
     }
 }

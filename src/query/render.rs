@@ -69,6 +69,9 @@ pub fn credentials_text(credentials: &[CredentialView]) -> String {
             credential.inject_as.as_deref().unwrap_or("none"),
             credential.summary.status
         ));
+        if let Some(slot) = &credential.slot {
+            output.push_str(&format!("  Vault slot: {slot}\n"));
+        }
         if let Some(date) = &credential.expires_at {
             output.push_str(&format!("  Expires at {date}\n"));
         }
@@ -180,6 +183,7 @@ pub fn credentials_json(version: i64, credentials: &[CredentialView]) -> JsonVal
             "usages": credential.usages,
         });
         if let Some(date) = &credential.expires_at { row["expires_at"] = json!(date); }
+        if let Some(slot) = &credential.slot { row["slot"] = json!(slot); }
         if credential.lease { row["output"] = json!("json"); }
         if let Some(fill) = &credential.fill { row["fill"] = json!(fill); }
         row

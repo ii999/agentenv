@@ -34,6 +34,18 @@ impl TestStore {
     }
 
     pub(crate) fn read(&self, service: &str, account: &str) -> Result<Option<Secret>, AppError> {
+        if let Some(path) = std::env::var_os("AGENTENV_TEST_KEYCHAIN_READ_COUNT") {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(b"+"))
+                .map_err(|error| {
+                    AppError::Credential(format!("cannot count test reads: {error}"))
+                })?;
+        }
+        pause_at_barrier("AGENTENV_TEST_KEYCHAIN_READ_BARRIER");
         let records = self.load()?;
         let Some(record) = records
             .into_iter()
@@ -75,7 +87,7 @@ impl TestStore {
     }
 
     pub(crate) fn delete(&self, service: &str, account: &str) -> Result<StoredDeletion, AppError> {
-        pause_at_delete_barrier();
+        pause_at_barrier("AGENTENV_TEST_KEYCHAIN_DELETE_BARRIER");
         let mut records = self.load()?;
         let before = records.len();
         records.retain(|record| record.service != service || record.account != account);
@@ -113,11 +125,10 @@ impl TestStore {
     }
 }
 
-/// With `AGENTENV_TEST_KEYCHAIN_DELETE_BARRIER` naming a directory, a delete
-/// creates `paused` there and waits up to 30 seconds for `resume`, so a test
-/// can run a competing command while the removal sits at the provider call.
-fn pause_at_delete_barrier() {
-    let Some(directory) = std::env::var_os("AGENTENV_TEST_KEYCHAIN_DELETE_BARRIER") else {
+/// Tests can exercise a competing edit while a provider operation waits
+/// for authorization. Write only markers, never selectors or values.
+fn pause_at_barrier(variable: &str) {
+    let Some(directory) = std::env::var_os(variable) else {
         return;
     };
     let directory = PathBuf::from(directory);

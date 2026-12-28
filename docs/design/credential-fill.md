@@ -39,7 +39,7 @@ outside scope.
 ## Codebase integration and boundaries
 
 - `src/credential/mod.rs` owns provider selection and resolution for `env`,
-  `keychain`, and `command` credentials, exposing `Provider::resolve` for
+  `keychain`, `vault` and `command` credentials, exposing `Provider::resolve` for
   ordinary environment injection and `Provider::resolve_confidential(line_oriented: bool)`
   with `FILL_VALUE_LIMIT` (`8,192` bytes) for confidential callers.
 - `src/credential/secret.rs` keeps secret bytes in zeroizing storage
@@ -57,7 +57,7 @@ outside scope.
   sides reject expired leases and the mutation gate checks the effective
   expiry again.
 - `src/credential/resolver.rs` and `src/credential/resolver/windows.rs` run
-  keychain and command resolution in an isolated child process invoked via
+  keychain, vault and command resolution in an isolated child process invoked via
   `--agentenv-resolver` (using an unnamed Unix socket pair and process-group
   termination on Unix, or a current-user-only local named pipe and kill-on-close
   Job Object on Windows; see [sudo execution](sudo-execution.md) and
@@ -413,7 +413,7 @@ has its own cleanup grace period:
    the page target ID, the session and frame ID of each frame in the chain,
    and the element's `Runtime` object ID.
 4. **Confidential credential resolution:** Resolve the credential within the
-   remaining operation budget (`env` in-process, `keychain` and `command` via
+   remaining operation budget (`env` in-process, `keychain`, `vault` and `command` via
    the cancellable `--agentenv-resolver` subprocess in `ResolutionStage::Fill`)
    and validate it with `Secret::validate_fill(8192)`.
 5. **Revalidate and deliver:** Verify that no cancellation or timeout occurred
@@ -590,9 +590,13 @@ in a sandbox, so a Codex agent requests escalated permission for the
 
 - Filling requires `fill` or `environment` usage. Authentication and
   stdin-only credentials fail preflight with exit code 2.
-- `keychain` and `command` credentials resolve inside the isolated
+- `keychain`, `vault` and `command` credentials resolve inside the isolated
   `--agentenv-resolver` child process under the remaining `--timeout-ms`
-  budget; `env` credentials resolve in-process.
+  budget. The [vault provider](local-vault.md) sends a slot selector to the
+  resolver, which opens the ordinary domain locally. A stored privileged
+  label prevents filling even if the configuration changes or a sudo grant
+  is active. The resolver reply contains no master key. `env` credentials
+  resolve in-process.
 - On timeout or signal cancellation (`SIGINT`, `SIGTERM`, `SIGHUP`, `Ctrl+C`),
   the coordinator drops the operation, which kills the resolver child and
   waits for it (process-group `SIGKILL` on Unix; closing the

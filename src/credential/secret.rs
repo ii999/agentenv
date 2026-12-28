@@ -134,6 +134,12 @@ impl Secret {
         Ok(())
     }
 
+    /// The vault may supply the same entry to several aliases with
+    /// independent local expiration policies.
+    pub(super) fn duplicate(&self) -> Self {
+        Self(self.0.clone(), self.1)
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }

@@ -70,20 +70,19 @@ pub enum ResolveError {
     Timeout,
     /// The macOS helper reported a classified failure without candidate bytes.
     Keychain(KeychainFailure),
+    Vault(super::vault::VaultError),
 }
 
 impl fmt::Display for ResolveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::Keychain(error) = self {
-            return error.fmt(formatter);
-        }
         formatter.write_str(match self {
+            Self::Keychain(error) => return error.fmt(formatter),
+            Self::Vault(error) => return error.fmt(formatter),
             Self::Expired => "the credential expired",
             Self::NotPermitted => "the credential does not permit this use",
             Self::Provider => "the credential provider failed",
             Self::Value => "the credential value is not supported for this use",
             Self::Timeout => "the credential lookup deadline expired",
-            Self::Keychain(_) => unreachable!("Keychain diagnostics are rendered above"),
         })
     }
 }
@@ -92,6 +91,7 @@ impl From<ResolveError> for AppError {
     fn from(error: ResolveError) -> Self {
         match error {
             ResolveError::Keychain(error) => Self::Keychain(error),
+            ResolveError::Vault(error) => Self::Vault(error),
             ResolveError::Expired => Self::Lifetime(super::LifetimeError::Expired),
             _ => failure(),
         }
@@ -177,13 +177,14 @@ pub fn internal_entry() -> Option<i32> {
 }
 
 use crate::config::Provider;
-const MAGIC: &[u8; 5] = b"AGER\x04";
+const MAGIC: &[u8; 5] = b"AGER\x05";
 const MAX_REQUEST: usize = 65536;
 const STATUS_OK: u8 = 0;
 const STATUS_PROVIDER: u8 = 1;
 const STATUS_VALUE: u8 = 2;
 const STATUS_EXPIRED: u8 = 4;
 const STATUS_KEYCHAIN: u8 = 3;
+const STATUS_VAULT: u8 = 5;
 const DIAGNOSTIC_LIMIT: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -198,6 +199,7 @@ struct Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum ProviderRequest {
+    Vault { slot: String },
     Keychain { service: String, account: String },
     Command { argv: Vec<String> },
 }
@@ -212,6 +214,7 @@ fn encode_request(
             service: service.clone(),
             account: account.clone(),
         },
+        Provider::Vault { slot } => ProviderRequest::Vault { slot: slot.clone() },
         Provider::Command { argv } => ProviderRequest::Command { argv: argv.clone() },
         Provider::Env { .. } => return Err(ResolveError::NotPermitted),
     };
@@ -265,7 +268,7 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         STATUS_OK => {}
         STATUS_EXPIRED => return Err(ResolveError::Expired),
         STATUS_VALUE => return Err(ResolveError::Value),
-        STATUS_KEYCHAIN => {
+        status @ (STATUS_KEYCHAIN | STATUS_VAULT) => {
             let length = channel
                 .read_u16()
                 .await
@@ -278,9 +281,15 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 .read_exact(&mut diagnostic)
                 .await
                 .map_err(|_| ResolveError::Provider)?;
-            let failure =
-                serde_json::from_slice(&diagnostic).map_err(|_| ResolveError::Provider)?;
-            return Err(ResolveError::Keychain(failure));
+            return Err(if status == STATUS_VAULT {
+                ResolveError::Vault(
+                    serde_json::from_slice(&diagnostic).map_err(|_| ResolveError::Provider)?,
+                )
+            } else {
+                ResolveError::Keychain(
+                    serde_json::from_slice(&diagnostic).map_err(|_| ResolveError::Provider)?,
+                )
+            });
         }
         _ => return Err(ResolveError::Provider),
     }
@@ -327,6 +336,7 @@ enum ProviderFailure {
     Expired,
     Value,
     Keychain(KeychainFailure),
+    Vault(super::vault::VaultError),
 }
 
 fn failure_payload(error: &ProviderFailure) -> Result<Vec<u8>, AppError> {
@@ -334,21 +344,24 @@ fn failure_payload(error: &ProviderFailure) -> Result<Vec<u8>, AppError> {
         ProviderFailure::Expired => Ok(vec![STATUS_EXPIRED]),
         ProviderFailure::Provider => Ok(vec![STATUS_PROVIDER]),
         ProviderFailure::Value => Ok(vec![STATUS_VALUE]),
-        ProviderFailure::Keychain(error) => {
-            let encoded = serde_json::to_vec(error).map_err(|_| failure())?;
-            if encoded.len() > DIAGNOSTIC_LIMIT {
-                return Err(failure());
-            }
-            let mut payload = vec![STATUS_KEYCHAIN];
-            payload.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
-            payload.extend_from_slice(&encoded);
-            Ok(payload)
-        }
+        ProviderFailure::Keychain(error) => diagnostic_payload(STATUS_KEYCHAIN, error),
+        ProviderFailure::Vault(error) => diagnostic_payload(STATUS_VAULT, error),
     }
 }
 
+fn diagnostic_payload(status: u8, error: &impl Serialize) -> Result<Vec<u8>, AppError> {
+    let encoded = serde_json::to_vec(error).map_err(|_| failure())?;
+    if encoded.len() > DIAGNOSTIC_LIMIT {
+        return Err(failure());
+    }
+    let mut payload = vec![status];
+    payload.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+    payload.extend_from_slice(&encoded);
+    Ok(payload)
+}
+
 fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
-    use crate::credential::{provider_for, ConfidentialError};
+    use crate::credential::{provider_with_io, ConfidentialError};
     let request: Request =
         serde_json::from_slice(metadata).map_err(|_| ProviderFailure::Provider)?;
     let stage = request.stage;
@@ -356,7 +369,16 @@ fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
         return Err(ProviderFailure::Provider);
     }
     let provider = match request.provider {
-        ProviderRequest::Keychain { service, account } => Provider::Keychain { service, account },
+        ProviderRequest::Keychain { service, account }
+            if !super::vault::reserved(&service, &account) =>
+        {
+            Provider::Keychain { service, account }
+        }
+        ProviderRequest::Vault { slot }
+            if crate::config::model::is_valid_credential_name(&slot) =>
+        {
+            Provider::Vault { slot }
+        }
         ProviderRequest::Command { argv } if !argv.is_empty() => Provider::Command { argv },
         _ => return Err(ProviderFailure::Provider),
     };
@@ -375,7 +397,8 @@ fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
     // credentials have under ordinary resolution; authentication stages
     // keep raw bytes and reject line endings through their validation.
     let line_oriented = stage == ResolutionStage::Fill;
-    let secret = match provider_for(&definition).resolve_confidential(line_oriented) {
+    let provider = provider_with_io(&definition, true, request.limit);
+    let secret = match provider.resolve_confidential(line_oriented) {
         Ok(secret) => secret,
         Err(ConfidentialError::Lifetime(super::LifetimeError::Expired)) => {
             return Err(ProviderFailure::Expired)
@@ -386,6 +409,7 @@ fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
             | ConfidentialError::Lifetime(_),
         ) => return Err(ProviderFailure::Provider),
         Err(ConfidentialError::Value) => return Err(ProviderFailure::Value),
+        Err(ConfidentialError::Vault(error)) => return Err(ProviderFailure::Vault(error)),
         Err(ConfidentialError::Keychain(error)) => return Err(ProviderFailure::Keychain(error)),
     };
     if stage.validate(&secret, request.limit).is_err() {

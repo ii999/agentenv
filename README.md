@@ -7,10 +7,10 @@ through validated, format-preserving writes, and can launch a target process
 with selected configuration and credential values in a temporary environment.
 
 The configuration file contains ordinary values and references to credentials.
-Credential values live in an environment variable, a platform credential
-store, or an external password-manager command. `agentenv` does not write
-credential values to the TOML file; write commands add definitions and
-ordinary values only.
+Credential values come from the platform credential store, the optional
+[encrypted local vault](#encrypted-local-vault), an environment variable or
+an external password manager. The TOML file holds definitions and ordinary
+values only.
 
 ## Installation
 
@@ -174,9 +174,10 @@ the checksums. Do not put credentials in the URL.
 ### macOS Keychain access
 
 The macOS credential helper starts for one operation and exits afterward. It
-does not install a background service. Credentials remain in the user's
-Keychain and travel over a private inherited local socket; they are not placed
-in helper arguments, logs, or temporary files.
+does not install a background service. The helper sends direct Keychain
+values and the ordinary vault key over a private inherited socket. The privileged vault key
+stays in the helper. Secret values stay out of arguments, logs and temporary
+files.
 
 Credential operations require the installed, verified helper. A missing helper,
 invalid existing helper, or partial installation produces an actionable error
@@ -212,15 +213,19 @@ agentenv keychain setup --replace-helper
 ```
 
 Replacing the helper can require authorization for existing items again.
-Use this operation for an intended helper upgrade or repair, rather than for
-an ordinary locked-Keychain error.
+The [encrypted local vault](#encrypted-local-vault) stores shared keys for
+two security domains. A helper update may require access again for the keys
+and the authorization record. Direct Keychain items retain their individual
+access rules. Replace the helper only for an intended upgrade or repair.
 
 The helper reports an operation revision, which `agentenv keychain status`
 shows. Revision 1 helpers, installed by agentenv 0.7.0 and earlier, read and
 store credentials. Revision 2 adds deletion for
 `credential remove --delete-stored`. Revision 3 adds create-only storage for
-`credential migrate`. Existing helpers keep their supported operations after
-an update. If you need a newer operation, upgrade the helper explicitly with
+`credential migrate` and vault key enrollment. Revision 4 adds the privileged
+vault, identity confirmation and key rotation. Existing helpers keep their
+supported operations after an update. If you need a newer operation,
+upgrade the helper explicitly with
 `agentenv keychain setup --replace-helper`. macOS may request authorization
 again for existing items. The `--from <file>` option selects the helper from
 another complete release or source build. An invalid candidate is rejected.
@@ -434,8 +439,8 @@ ordinary entries individually. `--project` limits the inspection to entries
 required by an approved project. Repeated `--with` selects a single combined
 run plan so cross-entry collisions are visible. These two scopes are exclusive.
 
-By default a keychain definition or discoverable provider executable is only
-`configured`. Use `--resolve` to access those providers and check whether they
+A keychain or vault definition and a discoverable provider executable are
+reported as `configured` by default. Use `--resolve` to access those providers and check whether they
 return a usable value. This can run commands or open authorization windows.
 It does not contact a service to test the credential. A failed diagnostic
 returns a nonzero exit code and still supplies its checks in JSON.
@@ -767,9 +772,9 @@ and leaves the host's pages open.
 
 ### Windows focused input
 
-Windows builds support `env`, Windows Credential Manager (`keychain`), and
-`command` providers for CDP and desktop filling. Keychain and command lookup
-use a cancellable child process and private named pipe, not CLI stdout.
+Windows builds support `env`, Windows Credential Manager (`keychain`),
+`vault` and `command` providers for CDP and desktop filling. Keychain, vault
+and command lookups use a cancellable child process and private named pipe.
 
 ```powershell
 agentenv credential fill --capabilities --json
@@ -880,14 +885,18 @@ User environment information is available through `agentenv`.
   to record configuration or define credentials, and never write a secret value
   into the file.
 - When a credential (and its entry) is directly required by the task and not
-  yet defined, create the `keychain` credential definition and entry reference
-  directly, tell the user you are opening the credential window, run
+  yet defined, use the requested provider or default to `keychain`. Create
+  the definition and entry reference. Check for a retained slot before
+  entering a vault value. For a missing managed value, tell the user you
+  are opening the credential window, run
   `agentenv credential set <name> --input dialog --json`, wait for
   `status: "stored"`, and continue the task instead of skipping the step.
-- When an existing `keychain` credential has no stored value yet, tell the user
-  you are opening the credential window, run
+- When a keychain item or a slot in a verified vault has no stored value,
+  tell the user you are opening the credential window, run
   `agentenv credential set <name> --input dialog --json`, wait for
   `status: "stored"`, and continue without stopping first to ask permission.
+- A missing vault file or master key requires recovery. Do not initialize
+  a replacement or collect a backup passphrase in chat.
 - When other required configuration is missing, ask the user for confirmation
   (and any undetermined values), create it with `agentenv set`, and continue.
 - Never print, log, persist, or summarize resolved credentials.
@@ -914,13 +923,16 @@ Do not guess an unrelated field name, silently switch profiles, or substitute
 another credential, and never leave a required step unexecuted only to report
 at the end that a credential or entry was missing. When a credential (and its
 entry) is directly required by the task and not yet defined, create the
-`keychain` credential definition (`agentenv credential add ...`) and entry
-reference (`agentenv set ...`), tell the user you are opening the credential
-window, run `agentenv credential set <name> --input dialog --json`, wait for
-`status: "stored"`, and execute the step. The same dialog flow applies when an
-existing `keychain` credential has no stored value yet. For other missing
-configuration whose values are not already clear from the task, ask the user
-for confirmation and create it before continuing.
+definition (`agentenv credential add ...`) and entry reference
+(`agentenv set ...`). Follow the requested storage choice or default to
+`keychain`. When a keychain item or a slot in a verified vault needs a
+value, tell the user you are opening the credential window. Run
+`agentenv credential set <name> --input dialog --json`, wait for
+`status: "stored"` and execute the step. Follow the
+[vault recovery instructions](#encrypted-local-vault) for a missing
+master key or a damaged file. For other missing configuration whose values
+are not clear from the task, ask the user for confirmation and create it
+before continuing.
 
 ### Finding injection target names
 
@@ -1010,6 +1022,7 @@ agentenv credential refs <name> --json
 agentenv credential check <name> [--min-ttl 30m] [--json]
 agentenv credential rename <name> <new-name>
 agentenv credential migrate <name> --to keychain [--service <service>] [--account <account>]
+agentenv credential migrate <name> --to vault
 agentenv credential rotate <name> [--ttl 2h] [--input dialog --json]
 agentenv credential set <name>
 agentenv credential set <name> --input dialog --json
@@ -1018,6 +1031,8 @@ agentenv credential add <name> --description "<text>" --provider env \
     --env-var <NAME> --inject-as <ENV>
 agentenv credential add <name> --description "<text>" --provider keychain \
     --service <service> --account <account> --inject-as <ENV>
+agentenv credential add <name> --description "<text>" --provider vault \
+    [--slot <slot>] --inject-as <ENV>
 agentenv credential add <name> --description "<text>" --provider command \
     --argv <arg> [--argv <arg> ...] --inject-as <ENV>
 agentenv credential add <name> --description "<text>" --provider keychain \
@@ -1053,13 +1068,13 @@ refreshes installed agent skills; see [Update](#update).
 `credential list` performs only a shallow status check and does not read a
 secret store or execute a provider command. `credential check` resolves one
 credential and reports availability without printing its value. Run
-`credential set` directly to enter a keychain credential in its terminal editor;
-do not put the value in argv, an environment variable, chat, a command
+`credential set` directly to enter a keychain or vault value in its terminal editor.
+Do not put the value in argv, an environment variable, chat, a command
 pipe, or a file. Environment and command credentials are managed by their external
 systems and cannot be set by this command. `credential add` writes a
 credential definition to the config file — never a value; define the
 credential first, then reference it from entries (`credential://<name>`) and,
-for the keychain provider, store its value with `credential set`.
+for the keychain and vault providers, store its value with `credential set`.
 
 For Agent-guided entry, tell the user the credential window is opening and run
 `credential set <name> --input dialog --json` without a PTY instead of stopping
@@ -1140,17 +1155,17 @@ Use `--clear-fill-policy` to remove destination restrictions explicitly.
 refuses while any profile entry still references the credential, including a
 sudo target's `credential` and an SSH target's password login, and lists every
 referencing path so you can remove or replace those references first. Without
-`--delete-stored`, the stored value stays in the platform credential store and
-the command says so for keychain credentials.
+`--delete-stored`, the value stays in its keychain item or vault slot.
 
-`--delete-stored` also deletes the keychain value the definition reads. The
-deletion cannot be undone, so the command asks for confirmation at a terminal;
-without a terminal it requires `--yes`. It applies only to the keychain
-provider and is refused when another definition reads the same service and
-account (on Windows, two selectors share an item when their
-`<account>.<service>` Credential Manager targets match). The config file is
-written first and the value deleted second, so a removal that cannot write
-the file leaves both unchanged. When the credential store refuses the
+With `--delete-stored`, removing a definition also deletes the value at its
+current location. This is irreversible. The command requests confirmation
+at a terminal and requires `--yes` without one. It refuses deletion if another
+definition references the same vault slot or keychain item. On Windows, two
+selectors share an item when their `<account>.<service>` Credential Manager
+targets match. Removing a vault slot leaves any original Keychain item alone.
+
+The configuration is written first and the value deleted second. If the
+configuration cannot be written, both remain unchanged. When the credential store refuses the
 deletion, the definition is restored. When the macOS credential helper does
 not confirm a deletion, the value may or may not be gone and the definition
 stays removed; run the command again after re-adding the definition, or check
@@ -1162,14 +1177,243 @@ holds what it wrote, and keeps the value and fails if it does not. A change an
 editor saves after that check, for example while the macOS unlock window is
 open, is not detected. A value that is
 already absent is reported and the definition is still removed. On macOS,
-deletion needs credential helper revision 2 or later; see
+deleting a Keychain item needs credential helper revision 2 or later. See
 [macOS Keychain access](#macos-keychain-access).
+
+### Encrypted local vault
+
+The vault keeps ordinary credentials and authentication passwords under
+independent random keys. Environment injection, stdin delivery and form
+filling use the ordinary domain. The privileged domain contains slots with
+`sudo` or `ssh-password` usage. Two definitions can share a slot within one
+domain. Changing the configuration cannot turn a privileged slot into an
+ordinary one. Direct `keychain` and `command` credentials keep their own access
+rules. Installing or updating agentenv leaves the vault and bindings in place.
+
+#### Authorize privileged use
+
+On macOS, the first request for a privileged password requires Touch ID.
+The approval covers **all privileged slots in this vault for 24 hours**.
+Subsequent uses, including from other processes, keep the original deadline.
+Locking the screen and sleeping leave the approval in force. Sleep counts
+toward the 24 hours. A separately locked Keychain can still ask for its
+own unlock. Cancellation, missing enrollment and biometric lockout prevent
+delivery. The sudo prompt has no account-password fallback.
+
+```bash
+agentenv vault status --verify
+agentenv vault lock
+```
+
+The verified report shows ordinary and privileged counts, binding problems
+and the remaining authorization time. Verification and `credential check`
+can check a protected entry without starting a grant. `vault lock` waits for
+in-flight operations, then revokes the grant. Rebooting, deleting a
+privileged slot and rotating the vault keys also end it. A password already
+delivered to a consumer cannot be recalled.
+
+If a check reports `grant-invalid`, run `agentenv vault lock` to remove the
+damaged authorization record. The next privileged use requires a new
+confirmation. Clearing the grant preserves credentials and master keys.
+
+The logged-in account remains a trust boundary. A process running as that
+user can request privileged credentials during an active grant. Platforms
+without a supported verifier refuse operations that need confirmation.
+Read the [vault security model](docs/design/local-vault.md) before using a
+shared machine.
+
+#### Check Windows verification before migrating
+
+```powershell
+agentenv vault preflight --json
+agentenv vault preflight --verify
+```
+
+The first command checks the interactive desktop, local Credential Manager
+storage and the verification method without opening the vault or prompting.
+The second tests a real confirmation. Neither issues a sudo grant. A
+successful probe reports `ready`. A successful challenge reports `verified`.
+An unavailable or cancelled check exits with code 4 and gives the reason.
+
+On Windows 11, agentenv prefers Windows Hello. On Windows 10, or when the
+desktop interface or a configured Hello device is unavailable, choose
+**Verify with Windows sign-in** to use the account running agentenv.
+The same choice is available when policy disables the Hello device before
+a challenge. Windows sign-in still enforces system policy and must return
+the same user identity. Cancellation, a busy device, a timeout or a rejected
+challenge stops the operation. No other verifier is tried after a failure.
+
+The verification window belongs to agentenv, so Windows Terminal, IDEs and
+background clients can request confirmation without a console. If Windows
+keeps another app in front, select **agentenv vault** on the taskbar.
+New confirmations need a connected, unlocked, interactive desktop. Existing
+grants remain valid during lock and sleep and end at sign-out or the fixed
+24-hour deadline. A service or separate sign-in session cannot inherit one.
+
+Windows checks identity before creating a vault or importing even ordinary
+credentials. Backups, exports, restore, key changes and deletion of retained
+originals each need their own confirmation. If the system cannot verify the
+current account, keep the original provider and resolve the reported issue
+before migrating. No separate Windows vault password is needed. A portable
+backup still requires its own passphrase.
+
+New ordinary and privileged keys stay on the local machine for that user.
+If `vault status --verify` reports an earlier persistence policy, use
+`vault rotate-key` and verify the result before retiring the previous keys.
+Files from an earlier version remain readable with their original keys.
+See the [Windows guide](docs/design/windows-port.md#windows-vault-verification)
+for limits and diagnostics.
+
+#### Upgrade a version 1 vault
+
+On macOS, inspect `agentenv keychain status` first. If the installed helper
+has a revision below 4, use `agentenv keychain setup --replace-helper` with
+the new bundle. macOS may ask you to authorize access to existing items again.
+
+```bash
+agentenv vault upgrade --dry-run
+agentenv vault upgrade
+agentenv vault status --verify
+```
+
+Use the configuration that owns the slots. The preview shows assignments
+from that configuration without unlocking the file. Version 1 stores all
+values under one key and has no domain labels. Normal reads require the
+upgrade. If a slot has no binding, check its use and repeat the upgrade
+with `--ordinary-slot NAME` or `--privileged-slot NAME` for each such slot.
+The upgrade requires a fresh identity check and preserves slot names,
+retained originals and the configuration. The previous encrypted file
+and its single key still give access to the old mixed vault. See
+[Rotate and retire master keys](#rotate-and-retire-master-keys) for retirement.
+
+#### Migrate existing Keychain items
+
+Start with a preview. It reads the configuration without opening a credential
+store, creating a vault or writing to disk.
+
+```bash
+agentenv vault migrate --all --dry-run
+```
+
+Review the selected names and slots. The same command without `--dry-run`
+reads each selected Keychain item, creates the vault on first use, verifies
+the encrypted copies and switches the definitions together. macOS may ask
+for access to each original during this initial copy. Profile references,
+usage restrictions, expiration times and fill destinations stay in place.
+
+```bash
+agentenv vault migrate --all
+agentenv vault status --verify
+```
+
+A batch that includes privileged passwords requires a fresh identity check.
+It leaves the first-use Touch ID requirement in place. If aliases of the
+same original would span both domains, give them distinct original items
+before migrating.
+
+You can also pass one or more names, as in `agentenv vault migrate api_token
+registry_token`. With `--all`, repeat `--exclude NAME` to skip individual
+credentials. `--exclude-auth` skips both sudo and SSH password items. Each
+exclusion covers all aliases of the item. Credentials in the same batch
+that share an original share one slot. Select them together to keep them
+linked. To copy a single value from any supported external provider, use
+`agentenv credential migrate NAME --to vault`. Copying a renewable lease
+preserves its current expiration but stops renewal.
+
+**Originals are kept by default.** The vault continues to work without
+deleting them. Verify the new bindings and make a portable backup before
+deciding whether to delete anything. Preview retained originals with
+`agentenv vault cleanup --all`. This reads the vault and leaves the originals
+untouched. Only `agentenv vault cleanup NAME --yes` or an explicitly confirmed
+batch deletes matching originals. Cleanup groups slots by original Keychain
+item, including aliases that migrated in separate commands. Excluding any of
+them protects the entire original. The preview lists every affected name and
+slot. Cleanup checks references in the current configuration only. Check
+other configuration files and applications yourself.
+If a value changed or access fails, cleanup stops and reports how many items
+it finished. Items already deleted stay deleted.
+
+#### Add a credential or recover a vault
+
+```bash
+agentenv vault init
+agentenv credential add registry_token --provider vault \
+    --description "Registry access token." --inject-as REGISTRY_TOKEN
+agentenv vault status --verify
+```
+
+If the new slot is missing, enter its value with
+`agentenv credential set registry_token`. If a value is already present,
+check who uses the slot before changing it.
+
+A slot defaults to the credential name. Renaming the definition keeps its
+slot. Use `--slot NAME` to choose another slot or explicitly share one. All
+configurations using the same data directory share a vault. Even a default
+slot can hold a value from another configuration or a removed definition.
+Check the slot before using or replacing its value. Use
+`agentenv vault status` for the path and public format marker without
+unlocking. `--verify` authenticates the file, lists missing or unbound slots
+and counts retained originals. It cannot tell whether a remote service
+accepts a token.
+
+```bash
+agentenv vault backup /secure/location/credentials.aev
+```
+
+Choose a new file and a strong, unique passphrase at the hidden prompt.
+Every `vault backup` or `vault export` requires a fresh system identity
+check, including for an ordinary-only vault and with `--passphrase-stdin`.
+On macOS this check can use your account password or biometrics. Both
+commands create an encrypted archive. Exporting an individual slot with
+`credential migrate NAME --to keychain` also requires fresh confirmation.
+None of these operations uses or extends a privileged grant.
+
+Keep the passphrase and a copy of your configuration separately. A portable
+backup includes every slot, including unbound ones. Version 2 archives also
+record the security domains. Other providers, local keys, the grant and
+permission to clean up originals stay out of the backup.
+
+On the destination machine, prepare the platform credential store and restore
+the corresponding configuration. On macOS the signed helper must be ready.
+
+```bash
+agentenv vault restore /secure/location/credentials.aev
+agentenv vault status --verify
+```
+
+Restore requires identity confirmation, creates fresh local keys and leaves
+the configuration unchanged. A version 1 archive needs the same domain
+assignments as a version 1 upgrade. Use `--replace` only when you intend to
+replace the current file. It saves the previous encrypted file beside the
+new one and keeps the previous keys. Recover lost keys from the original
+keychain or use a portable backup with its passphrase. See
+[Vault storage and recovery](docs/design/local-vault.md) for paths,
+rollback instructions and private pipe input.
+
+#### Rotate and retire master keys
+
+```bash
+agentenv vault rotate-key
+agentenv vault status --verify
+```
+
+After fresh identity confirmation, rotation creates new keys, re-encrypts
+the slots, verifies the result and clears the old grant. It leaves the
+underlying credentials unchanged. The command prints a path to the
+previous encrypted file. Keep it and its keys until you have checked
+the new vault and your independent backup.
+
+When you are ready to give up rollback, run
+`agentenv vault retire-key PREVIOUS_FILE --yes` with that exact path.
+Retirement requires another identity check and permanently removes the
+old keys. **All local copies encrypted under those keys become unreadable.**
+Portable backups and direct Keychain originals remain usable.
 
 ### Credential references, migration and rotation
 
 `credential refs NAME` lists each referencing profile and field, its use,
 the effective environment target when applicable, and other definitions that
-read the same platform keychain item. `credential list --shared` selects
+read the same keychain item or vault slot. `credential list --shared` selects
 definitions with such aliases. `--unused` means no profile entry references
 the name. Direct fills, session grants and stdin runs still work by name.
 Neither filter deletes anything.
@@ -1226,8 +1470,10 @@ not invoke a provider to discover a dynamic expiration.
 
 ## Providers
 
-Prefer `keychain` or `command` for local development:
+Choose a provider according to how the credential is managed.
 
+- `vault` uses a [local encrypted file](#encrypted-local-vault) and a single
+  platform-store key. Direct and vault-backed items can coexist.
 - `keychain` uses the platform credential store: Keychain on macOS, Credential
   Manager on Windows, and a secret-service implementation such as GNOME
   Keyring or KWallet on Linux.

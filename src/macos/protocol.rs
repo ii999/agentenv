@@ -1,4 +1,4 @@
-//! One request and one response on a private inherited local socket.
+//! Request and response frames on a private inherited local socket.
 
 use std::io::{self, Read, Write};
 
@@ -15,11 +15,13 @@ use super::native::{Diagnostic, UnlockReport};
 pub const VERSION: u32 = 1;
 /// Revision of the helper's operations within [`VERSION`]. Revision 1 serves
 /// read, store, status, and unlock. Revision 2 adds delete and revision 3
-/// adds create-only migration. An installed
-/// helper with a lower revision keeps serving the operations it has, and the
-/// client refuses newer operations before sending them. The helper prints
-/// its revision for `--revision`; revision 1 helpers refuse that argument.
-pub const REVISION: u32 = 3;
+/// adds create-only migration. Revision 4 adds privileged vault operations.
+/// An installed helper with a lower revision keeps serving the operations
+/// it has. The client refuses newer operations before sending them. Keep a
+/// literal revision here because release checks read it from the source.
+pub const REVISION: u32 = 4;
+/// The first revision that supports privileged vault operations.
+pub const VAULT_REVISION: u32 = 4;
 /// The first revision that can store without replacing an existing item.
 pub const CREATE_REVISION: u32 = 3;
 /// The first revision that serves [`Request::Delete`].
@@ -33,6 +35,9 @@ const REPLY_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Request {
+    Vault {
+        request: crate::credential::vault::privilege::Command,
+    },
     Read {
         service: String,
         account: String,
@@ -63,6 +68,16 @@ pub(crate) enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Reply {
+    VaultDone,
+    VaultCompared {
+        same: bool,
+    },
+    VaultRemaining {
+        seconds: u64,
+    },
+    VaultFailed {
+        error: crate::credential::vault::VaultError,
+    },
     Read,
     Stored,
     Occupied,
@@ -152,12 +167,19 @@ fn check_magic(input: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
+fn has_payload(metadata: &Request) -> bool {
+    match metadata {
+        Request::Vault { request } => request.payload(),
+        other => matches!(other, Request::Store { .. } | Request::Create { .. }),
+    }
+}
+
 pub(crate) fn write_request(
     output: &mut impl Write,
     metadata: &Request,
     secret: Option<&Secret>,
 ) -> io::Result<()> {
-    if matches!(metadata, Request::Store { .. } | Request::Create { .. }) != secret.is_some() {
+    if has_payload(metadata) != secret.is_some() {
         return Err(invalid());
     }
     let encoded = serde_json::to_vec(metadata).map_err(|_| invalid())?;
@@ -177,7 +199,7 @@ pub(crate) fn read_request(input: &mut impl Read) -> io::Result<RequestFrame> {
     let encoded = read_bytes(input, u32::MAX as usize)?;
     let metadata: Request = serde_json::from_slice(&encoded).map_err(|_| invalid())?;
     let bytes = read_bytes(input, u32::MAX as usize)?;
-    let secret = if matches!(metadata, Request::Store { .. } | Request::Create { .. }) {
+    let secret = if has_payload(&metadata) {
         Some(
             CapturedSecret::new(bytes.to_vec())
                 .into_secret()

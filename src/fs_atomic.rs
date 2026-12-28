@@ -161,14 +161,14 @@ fn set_mode(_file: &File, _mode: u32) -> Result<(), WriteError> {
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &Path) {
+pub(crate) fn sync_directory(directory: &Path) {
     if let Ok(directory) = File::open(directory) {
         let _ = directory.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) {}
+pub(crate) fn sync_directory(_directory: &Path) {}
 
 #[cfg(test)]
 mod tests {

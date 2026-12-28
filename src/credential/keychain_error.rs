@@ -125,7 +125,7 @@ impl fmt::Display for KeychainFailure {
             ),
             KeychainReason::HelperOutdated if self.operation == KeychainOperation::Store => (
                 "the installed macOS credential helper predates create-only migration",
-                "migration needs helper revision 3 or later. Run 'agentenv keychain setup --replace-helper' to upgrade. macOS may ask to authorize existing credentials again",
+                "migration and vault key enrollment need helper revision 3 or later. Run 'agentenv keychain setup --replace-helper' to upgrade. macOS may ask to authorize existing credentials again",
             ),
             KeychainReason::HelperOutdated => (
                 "the installed macOS credential helper predates credential deletion",

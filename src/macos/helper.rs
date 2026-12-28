@@ -42,6 +42,9 @@ fn serve() -> io::Result<()> {
     channel.set_write_timeout(Some(Duration::from_secs(300)))?;
     let request = protocol::read_request(&mut channel)?;
     watch_parent(&channel)?;
+    if matches!(&request.metadata, Request::Vault { .. }) {
+        return super::vault::serve(channel, request);
+    }
     let frame = match operate(request) {
         Ok(frame) => frame,
         Err(error) => ReplyFrame {
@@ -93,6 +96,7 @@ fn operate(request: RequestFrame) -> Result<ReplyFrame, KeychainFailure> {
     let mut keychain = native::open_keychain()?;
     let mut secret = None;
     let metadata = match request.metadata {
+        Request::Vault { .. } => unreachable!("vault requests use their own channel handler"),
         Request::Read { service, account } => {
             secret = Some(native::read(&mut keychain, &service, &account)?);
             Reply::Read
