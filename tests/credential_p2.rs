@@ -218,21 +218,31 @@ fn unknown_credential_lists_defined_names_with_name_resolution_exit_code() {
 }
 
 #[test]
-fn credential_actions_reject_json_output() {
+fn credential_check_reports_missing_values_as_json_but_terminal_set_does_not() {
     let config = ConfigFile::new(&keychain_and_env_config());
-    for action in ["check", "set"] {
-        let run = run_ac(
-            config.path(),
-            &[],
-            &["credential", action, "openai_personal", "--json"],
-        );
-        assert_exit(&run, 1, "credential actions do not support JSON output");
-        assert_mentions(
-            &run,
-            "does not support --json",
-            "the unsupported flag is explained",
-        );
-    }
+    let check = run_ac(
+        config.path(),
+        &[(
+            "AGENTENV_TEST_KEYCHAIN",
+            config.store_path().to_str().unwrap(),
+        )],
+        &["credential", "check", "openai_personal", "--json"],
+    );
+    assert_exit(&check, 4, "a missing item is unavailable");
+    let value: serde_json::Value = serde_json::from_str(&check.stdout).unwrap();
+    assert_eq!(value["reason"], "missing");
+    assert_eq!(value["status"], "unavailable");
+    let set = run_ac(
+        config.path(),
+        &[],
+        &["credential", "set", "openai_personal", "--json"],
+    );
+    assert_exit(&set, 1, "only dialog set supports JSON output");
+    assert_mentions(
+        &set,
+        "does not support --json",
+        "the unsupported flag is explained",
+    );
 }
 
 fn keychain_and_env_config() -> String {

@@ -4,6 +4,7 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
+use super::{ExpiryArgs, PolicyArgs};
 use agentenv::config::write as config_write;
 use agentenv::config::write::{
     CredentialAddRequest, CredentialUpdateRequest, ProviderSpec, SetRequest, ValueSpec,
@@ -11,6 +12,7 @@ use agentenv::config::write::{
 use agentenv::config::{CredentialUsage, Provider};
 use agentenv::credential::{self, KeychainReason, StoredDeletion};
 use agentenv::error::AppError;
+use config_write::lifecycle::{self, ExpiryEdit, PolicyEdit};
 
 use super::{
     trusted_project_pin, Command, CredentialAddArgs, CredentialArgs, CredentialCommand,
@@ -38,12 +40,42 @@ pub(super) fn execute(
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Remove(_),
         }) => "credential remove",
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Rename { .. },
+        }) => "credential rename",
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Migrate { .. },
+        }) => "credential migrate",
+        Command::Credential(CredentialArgs {
+            command:
+                CredentialCommand::Rotate {
+                    name,
+                    input,
+                    expiry,
+                    clear_expiry,
+                    shared,
+                },
+        }) => {
+            let rotation =
+                lifecycle::Rotation::prepare(name, expiry.edit(*clear_expiry)?, *shared, env)?;
+            let result = super::credential::set(
+                rotation.config(),
+                name,
+                *input,
+                invocation.json,
+                rotation.save_policy,
+            )?;
+            if result.status == 0 {
+                rotation.finish()?;
+            }
+            return Ok(result);
+        }
         Command::Credential(_) => unreachable!("read credential command routed to writer"),
         _ => unreachable!("write::execute handles only write commands"),
     };
     if invocation.json {
         return Err(AppError::Usage(format!(
-            "{command_name} does not support --json; write commands have no JSON output"
+            "{command_name} does not support --json. Omit the flag for this operation"
         )));
     }
     let stdout = match invocation.command {
@@ -73,13 +105,22 @@ pub(super) fn execute(
         Command::Init => config_write::init(env)?,
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Add(args),
-        }) => config_write::credential_add(credential_add_request(args)?, env)?,
+        }) => config_write::credential_add(credential_add_request(*args)?, env)?,
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Update(args),
         }) => config_write::credential_update(
             CredentialUpdateRequest {
                 name: args.name,
-                usages: normalize_usages(args.usages),
+                policy: args.policy.edit(
+                    args.clear_expiry,
+                    args.clear_fill_policy,
+                    !args.usages.is_empty(),
+                )?,
+                usages: if args.usages.is_empty() {
+                    Vec::new()
+                } else {
+                    normalize_usages(args.usages)
+                },
                 inject_as: args.inject_as,
             },
             env,
@@ -87,6 +128,18 @@ pub(super) fn execute(
         Command::Credential(CredentialArgs {
             command: CredentialCommand::Remove(args),
         }) => credential_remove(args, env)?,
+        Command::Credential(CredentialArgs {
+            command: CredentialCommand::Rename { name, new_name },
+        }) => lifecycle::rename(&name, &new_name, env)?,
+        Command::Credential(CredentialArgs {
+            command:
+                CredentialCommand::Migrate {
+                    name,
+                    service,
+                    account,
+                    ..
+                },
+        }) => lifecycle::migrate(&name, &service, account.as_deref().unwrap_or(&name), env)?,
         _ => unreachable!("write::execute handles only write commands"),
     };
     Ok(Output {
@@ -217,6 +270,8 @@ fn confirm_stored_deletion(name: &str, service: &str, account: &str) -> Result<(
 /// mismatched provider-specific flags (AC-005.4).
 fn credential_add_request(args: CredentialAddArgs) -> Result<CredentialAddRequest, AppError> {
     let CredentialAddArgs {
+        policy,
+        output,
         name,
         description,
         provider,
@@ -285,6 +340,8 @@ fn credential_add_request(args: CredentialAddArgs) -> Result<CredentialAddReques
         name,
         description,
         provider: spec,
+        policy: policy.edit(false, false, true)?,
+        lease: output.is_some(),
         inject_as,
         usages: normalize_usages(usages),
         explicit_usages,
@@ -299,8 +356,62 @@ fn normalize_usages(values: Vec<CredentialUsageArg>) -> Vec<CredentialUsage> {
         .into_iter()
         .map(|value| match value {
             CredentialUsageArg::Environment => CredentialUsage::Environment,
+            CredentialUsageArg::Fill => CredentialUsage::Fill,
+            CredentialUsageArg::Stdin => CredentialUsage::Stdin,
             CredentialUsageArg::Sudo => CredentialUsage::Sudo,
             CredentialUsageArg::SshPassword => CredentialUsage::SshPassword,
         })
         .collect()
+}
+
+impl ExpiryArgs {
+    fn edit(&self, clear: bool) -> Result<ExpiryEdit, AppError> {
+        let date = match self.ttl {
+            Some(duration) => Some(
+                time::OffsetDateTime::now_utc()
+                    .checked_add(duration)
+                    .ok_or_else(|| AppError::Usage("--ttl is too large".into()))?,
+            ),
+            None => self.expires_at,
+        };
+        if let Some(expiry) = date {
+            if expiry <= time::OffsetDateTime::now_utc() {
+                return Err(AppError::Usage("supply a future expiration time".into()));
+            }
+            Ok(ExpiryEdit::Set(expiry))
+        } else if clear {
+            Ok(ExpiryEdit::Clear)
+        } else {
+            Ok(ExpiryEdit::Preserve)
+        }
+    }
+}
+
+impl PolicyArgs {
+    fn edit(
+        self,
+        clear_expiry: bool,
+        clear_fill: bool,
+        has_usage: bool,
+    ) -> Result<PolicyEdit, AppError> {
+        let expiry = self.expiry.edit(clear_expiry)?;
+        let destinations = (clear_fill
+            || !self.allow_origin.is_empty()
+            || !self.allow_bundle_id.is_empty()
+            || !self.allow_executable.is_empty())
+        .then_some(agentenv::config::FillPolicy {
+            origins: self.allow_origin,
+            bundle_ids: self.allow_bundle_id,
+            executables: self.allow_executable,
+        });
+        if !has_usage && destinations.is_none() && matches!(expiry, ExpiryEdit::Preserve) {
+            return Err(AppError::Usage(
+                "specify --usage, an expiry change or a fill policy".into(),
+            ));
+        }
+        Ok(PolicyEdit {
+            expiry,
+            destinations,
+        })
+    }
 }

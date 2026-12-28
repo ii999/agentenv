@@ -11,13 +11,22 @@ use crate::error::AppError;
 pub(crate) struct CommandProvider {
     credential_name: String,
     argv: Vec<String>,
+    lease: bool,
+    interactive: bool,
 }
 
 impl CommandProvider {
-    pub(crate) fn new(credential_name: String, argv: Vec<String>) -> Self {
+    pub(crate) fn new(
+        credential_name: String,
+        argv: Vec<String>,
+        lease: bool,
+        interactive: bool,
+    ) -> Self {
         Self {
             credential_name,
             argv,
+            lease,
+            interactive,
         }
     }
 
@@ -33,6 +42,17 @@ impl Provider for CommandProvider {
     }
 
     fn resolve(&self) -> Result<Secret, AppError> {
+        if self.lease {
+            return self
+                .resolve_confidential(true)
+                .map_err(|error| match error {
+                    ConfidentialError::Lifetime(reason) => AppError::Lifetime(reason),
+                    _ => AppError::Credential(format!(
+                        "command credential '{}' could not obtain a fresh lease",
+                        self.credential_name
+                    )),
+                });
+        }
         let program = self.program();
         if program.is_empty() {
             return Err(AppError::Credential(format!(
@@ -40,10 +60,15 @@ impl Provider for CommandProvider {
                 self.credential_name, self.credential_name
             )));
         }
+        let stream = if self.interactive {
+            Stdio::inherit
+        } else {
+            Stdio::null
+        };
         let output = Command::new(program)
             .args(&self.argv[1..])
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stdin(stream())
+            .stderr(stream())
             .stdout(Stdio::piped())
             .output()
             .map_err(|error| {
@@ -90,7 +115,11 @@ impl Provider for CommandProvider {
         // followed by CRLF still classifies through the stage's own limit as
         // a value rejection rather than an execution failure. One further
         // byte detects overflow without ever accepting a truncated value.
-        let limit = FILL_VALUE_LIMIT + 2;
+        let limit = if self.lease {
+            64 * 1024
+        } else {
+            FILL_VALUE_LIMIT + 2
+        };
         let mut bytes = zeroize::Zeroizing::new(vec![0_u8; limit + 1]);
         let mut length = 0;
         let mut stdout = child.stdout.take().ok_or(ConfidentialError::Execution)?;
@@ -122,6 +151,10 @@ impl Provider for CommandProvider {
             .success()
         {
             return Err(ConfidentialError::Execution);
+        }
+        if self.lease {
+            return super::lifetime::decode_lease(&bytes[..length])
+                .map_err(ConfidentialError::Lifetime);
         }
         let captured = CapturedSecret::new(bytes[..length].to_vec());
         let captured = if line_oriented {

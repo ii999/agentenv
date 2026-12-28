@@ -161,7 +161,9 @@ fn validate_requirement(
     violations: &mut Vec<Violation>,
 ) -> Option<Requirement> {
     let entry_path = child_path("requires", entry);
-    let entry_is_valid = Segments::parse(entry).is_ok_and(|segments| segments.len() == 1);
+    // TOML has already decoded the key as a single segment, including
+    // literal dots or spaces that need quoting in a CLI path.
+    let entry_is_valid = !entry.is_empty() && !entry.contains('"');
     if !entry_is_valid {
         violations.push(violation(
             &entry_path,

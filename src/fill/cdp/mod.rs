@@ -59,7 +59,8 @@ pub struct CdpBackend {
     page_session: Option<String>,
     children: Vec<Child>,
     worlds: HashMap<(String, String), i64>,
-    prepared: Option<(PageTarget, Vec<FrameRef>, Element)>,
+    prepared: Option<(PageTarget, Vec<FrameRef>, Element, Option<Element>)>,
+    policy: Option<crate::config::FillPolicy>,
 }
 
 impl CdpBackend {
@@ -71,6 +72,7 @@ impl CdpBackend {
             children: Vec::new(),
             worlds: HashMap::new(),
             prepared: None,
+            policy: None,
         }
     }
 }
@@ -84,6 +86,14 @@ fn protocol(error: CdpError, reason: Reason) -> FillError {
 }
 
 impl Backend for CdpBackend {
+    fn restrict(&mut self, policy: &crate::config::FillPolicy) -> Result<(), FillError> {
+        if !policy.allows_page(&self.target.page_url) {
+            return Err(super::destination_denied());
+        }
+        self.policy = Some(policy.clone());
+        Ok(())
+    }
+
     fn name(&self) -> &'static str {
         "cdp"
     }
@@ -98,8 +108,22 @@ impl Backend for CdpBackend {
         self.check_devtools(&page).await?;
         self.attach(&page).await?;
         let chain = self.resolve_chain().await?;
-        let element = self.find_element(&chain).await?;
-        self.prepared = Some((page, chain, element));
+        let element = self
+            .find_element(&chain, &self.target.selector.clone())
+            .await?;
+        let username = if let Some(login) = self.target.username.clone() {
+            let other = self.find_element(&chain, &login.field).await?;
+            if self.same_node(&element, &other).await? {
+                return Err(fail(
+                    Reason::TargetAmbiguous,
+                    "username and password select the same field",
+                ));
+            }
+            Some(other)
+        } else {
+            None
+        };
+        self.prepared = Some((page, chain, element, username));
         Ok(())
     }
 
@@ -107,14 +131,51 @@ impl Backend for CdpBackend {
         #[cfg(all(feature = "test-support", debug_assertions))]
         test_delay().await;
 
-        let (page, chain, element) = self
+        let (page, chain, element, username) = self
             .prepared
             .clone()
             .ok_or_else(|| fail(Reason::TargetChanged, "the destination was not prepared"))?;
         // A DevTools window opened during credential lookup is a conflict
         // like one open at preflight.
         self.check_devtools(&page).await?;
-        self.revalidate(&page, &chain, &element).await?;
+        let selector = self.target.selector.clone();
+        self.revalidate(&page, &chain, &element, &selector).await?;
+        let page_session = self.page_session.clone().unwrap_or_default();
+        if let (Some(field), Some(login)) = (username, self.target.username.clone()) {
+            self.revalidate(&page, &chain, &field, &login.field).await?;
+            self.focus(&field).await?;
+            delivery.begin_mutation()?;
+            self.insert(&page_session, &login.text).await?;
+            self.check_devtools(&page).await?;
+            self.revalidate(&page, &chain, &element, &selector).await?;
+        }
+        self.focus(&element).await?;
+        let value = delivery.begin_mutation()?;
+        self.insert(&page_session, value.as_str()).await?;
+        Ok(if self.target.username.is_some() {
+            Effect::FieldsFilled
+        } else {
+            Effect::FieldFilled
+        })
+    }
+
+    async fn release(&mut self, _grace: &Deadline) -> Result<(), FillError> {
+        self.prepared = None;
+        self.worlds.clear();
+        self.children.clear();
+        self.page_session = None;
+        match self.connection.take() {
+            Some(connection) => connection
+                .close()
+                .await
+                .map_err(|error| fail(Reason::CleanupUnconfirmed, error.message())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl CdpBackend {
+    async fn focus(&mut self, element: &Element) -> Result<(), FillError> {
         let focused = self
             .call(
                 &element.frame.session_id,
@@ -134,31 +195,19 @@ impl Backend for CdpBackend {
                 "the target element could not take focus; it may sit inside another editable region, or the page moved focus elsewhere",
             ));
         }
-        let page_session = self.page_session.clone().unwrap_or_default();
-        let value = delivery.begin_mutation()?;
+        Ok(())
+    }
+
+    async fn insert(&mut self, page_session: &str, text: &str) -> Result<(), FillError> {
         self.connection_mut()?
             .send(
-                Some(&page_session),
+                Some(page_session),
                 "Input.insertText",
-                json!({ "text": value.as_str() }),
+                json!({ "text": text }),
             )
             .await
             .map_err(|error| FillError::uncertain(Reason::DeliveryFailed, error.message()))?;
-        Ok(Effect::FieldFilled)
-    }
-
-    async fn release(&mut self, _grace: &Deadline) -> Result<(), FillError> {
-        self.prepared = None;
-        self.worlds.clear();
-        self.children.clear();
-        self.page_session = None;
-        match self.connection.take() {
-            Some(connection) => connection
-                .close()
-                .await
-                .map_err(|error| fail(Reason::CleanupUnconfirmed, error.message())),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -646,6 +695,28 @@ impl CdpBackend {
             self.world(&frame).await?;
             chain.push(frame);
         }
+        if let Some(policy) = self.policy.clone() {
+            for frame in &chain {
+                let world = self.world(frame).await?;
+                let response = self
+                    .call(
+                        &frame.session_id,
+                        Target::Context(world),
+                        "function() { return globalThis.origin; }",
+                        vec![],
+                        true,
+                        Reason::TargetChanged,
+                    )
+                    .await?;
+                if !response
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .is_some_and(|origin| policy.allows_page(origin))
+                {
+                    return Err(super::destination_denied());
+                }
+            }
+        }
         Ok(chain)
     }
 
@@ -656,13 +727,16 @@ impl CdpBackend {
             .map(|child| child.session_id.clone())
     }
 
-    async fn find_element(&mut self, chain: &[FrameRef]) -> Result<Element, FillError> {
+    async fn find_element(
+        &mut self,
+        chain: &[FrameRef],
+        selector: &str,
+    ) -> Result<Element, FillError> {
         let frame = chain.last().cloned().unwrap_or_else(|| FrameRef {
             session_id: String::new(),
             frame_id: String::new(),
         });
-        let selector = self.target.selector.clone();
-        let object_id = match self.query(&frame, &selector, Reason::TargetAbsent).await? {
+        let object_id = match self.query(&frame, selector, Reason::TargetAbsent).await? {
             (0, _) => {
                 return Err(fail(
                     Reason::TargetAbsent,
@@ -711,6 +785,7 @@ impl CdpBackend {
         page: &PageTarget,
         chain: &[FrameRef],
         element: &Element,
+        selector: &str,
     ) -> Result<(), FillError> {
         self.refresh_children().await?;
         let connected = self
@@ -746,7 +821,17 @@ impl CdpBackend {
                 "the frame chain changed after preparation",
             ));
         }
-        let current = self.find_element(&current_chain).await?;
+        let current = self.find_element(&current_chain, selector).await?;
+        if !self.same_node(element, &current).await? {
+            return Err(fail(
+                Reason::TargetChanged,
+                "the target element was replaced after preparation",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn same_node(&mut self, element: &Element, current: &Element) -> Result<bool, FillError> {
         let same = self
             .call(
                 &element.frame.session_id,
@@ -760,13 +845,7 @@ impl CdpBackend {
             .get("value")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !same {
-            return Err(fail(
-                Reason::TargetChanged,
-                "the target element was replaced after preparation",
-            ));
-        }
-        Ok(())
+        Ok(same)
     }
 }
 

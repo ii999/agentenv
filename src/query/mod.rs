@@ -154,6 +154,12 @@ pub fn credentials(config: &Config, env: &impl Fn(&str) -> Option<String>) -> Ve
             summary: credential_summary(credential, env),
             description: credential.description.clone(),
             inject_as: credential.inject_as.clone(),
+            expires_at: credential
+                .policy
+                .expires_at
+                .map(crate::credential::timestamp),
+            lease: credential.policy.lease,
+            fill: credential.policy.fill.clone(),
             usages: credential
                 .usages
                 .iter()
@@ -168,6 +174,9 @@ pub struct CredentialView {
     pub summary: CredentialSummary,
     pub description: String,
     pub inject_as: Option<String>,
+    pub expires_at: Option<String>,
+    pub lease: bool,
+    pub fill: Option<crate::config::FillPolicy>,
     pub usages: Vec<&'static str>,
 }
 

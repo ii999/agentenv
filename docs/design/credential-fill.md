@@ -17,7 +17,7 @@ implementation scope:
 | `desktop` (Windows) | Windows | Implemented (`src/fill/desktop.rs`, `#[cfg(windows)]`). Verifies the foreground PID and focused writable UI Automation `Edit` control, then sends zeroized Unicode key batches through Win32 `SendInput` (`effect: "input-sent"`). See [Windows port](windows-port.md). |
 | `desktop` (macOS) | macOS | Implemented (`src/fill/macos_desktop.rs`). Names the target process by `--expect-pid` or `--expect-bundle-id`, finds the element by focus or by `--window-title`, `--element-role`, and `--element-label` through the Accessibility API, and delivers through the `AXValue` setter (`--input value`, `effect: "field-filled"`) or per-process Unicode key events (`--input keys`, `effect: "input-sent"`). The CLI re-executes itself as its own responsible process so the Accessibility permission belongs to the signed `agentenv` executable (`src/macos/responsibility.rs`). |
 | `desktop` (Linux) | Linux X11/Wayland | Designed, not implemented. On Linux builds, `credential fill --backend desktop` validates arguments and fails before credential lookup with exit code 8 (`credential-fill: backend-unavailable: the desktop backend is not available in this build`). |
-| `playwright` | macOS, Linux, Windows | Designed, not implemented. `credential fill --backend playwright` validates arguments (including `--browser <chromium|firefox|webkit>`) and fails before credential lookup with exit code 8 (`credential-fill: backend-unavailable: the playwright backend is not available in this build; run 'agentenv credential fill --capabilities' to see what is`). |
+| `playwright` | macOS, Linux, Windows | The embedded Node.js bridge connects to a loopback `browser.bind()` endpoint and uses existing contexts and pages. It needs a compatible `playwright-core` package. |
 
 The CDP and Playwright transports serve different browser hosts and do not
 overlap: a host offers either a Chromium CDP endpoint or a shared Playwright
@@ -50,14 +50,19 @@ outside scope.
   null stdin, discarded stderr, and a fixed zeroized buffer bounded at
   `FILL_VALUE_LIMIT + 2` bytes (`8,194` bytes, allowing a trailing CRLF plus
   1-byte overflow detection). Fill resolution runs with `line_oriented = true`,
-  stripping a single trailing LF or CRLF before validation.
+  stripping a single trailing LF or CRLF before validation. JSON providers
+  use a separate 64 KiB envelope bound and preserve the decoded value.
+  The private resolver carries the expiry as a signed 128-bit UTC nanosecond
+  timestamp, using the maximum value for an unspecified expiration. Both
+  sides reject expired leases and the mutation gate checks the effective
+  expiry again.
 - `src/credential/resolver.rs` and `src/credential/resolver/windows.rs` run
   keychain and command resolution in an isolated child process invoked via
   `--agentenv-resolver` (using an unnamed Unix socket pair and process-group
   termination on Unix, or a current-user-only local named pipe and kill-on-close
   Job Object on Windows; see [sudo execution](sudo-execution.md) and
   [Windows port](windows-port.md)). Its `ResolutionStage::Fill` stage:
-  - admits only credentials whose `usages` permit `environment` and rejects
+  - accepts credentials with `fill` or `environment` usage and rejects
     `sudo` and `ssh-password` credentials before provider access;
   - enforces `FILL_VALUE_LIMIT` (`8,192` bytes) and `Secret::validate_fill` in
     both the child and the parent;
@@ -148,15 +153,39 @@ All page inspection uses fixed, read-only JavaScript expressions owned by
 protocol details, lab evidence, and residual constraints are recorded in
 [ADR 0001](adr/0001-native-rust-cdp-client.md).
 
-### Playwright transport (designed, not implemented)
+### Playwright transport
 
-Playwright protocol connections require the Playwright client library;
-reimplementing the custom Playwright wire protocol in Rust is out of scope.
-The designed Playwright backend uses an owned Node.js helper with
-`playwright-core` and `browserType.connect()` against a host-prepared shared
-endpoint. Until that helper and shared-endpoint integration are implemented,
-`--backend playwright` validates its CLI arguments and returns exit code 8
-(`backend-unavailable`).
+The CLI embeds [the TypeScript bridge](../../adapters/browser/src/bridge.ts)
+with `include_str!`. This keeps the bridge and the private framing protocol
+in the same release binary, including during update and rollback. The host
+supplies Node.js 24 or later and a matching trusted `playwright-core` package.
+The Rust backend resolves the dependency only from an explicitly selected
+absolute directory or the default user configuration directory. See
+[the adapter guide](../../adapters/browser/README.md) for setup.
+
+### Login profiles and destination policy
+
+A `kind = "login"` entry has one web URL, macOS bundle identifier or Windows
+executable. Its `password` is a reference. `fields.password` is a selector
+or control name, and the username and its field are optional as a pair.
+Configuration validation decodes the entry and rejects unknown properties.
+Normal runs refuse login entries. The fill command selects the profile under
+the same precedence as other reads, and rejects attempts to change the saved
+URL or replace the field selectors on the command line.
+
+For a credential with a `fill` table, the coordinator requires the backend
+to enforce the policy. Without a matching destination category the operation
+fails before resolution. Browser clients check the top-level origin and the
+frame chain at preflight and revalidation. macOS checks the running
+application's bundle identifier, including for PID selection. Windows uses
+the canonical executable path and retains the process handle.
+
+The saved username is ordinary configuration. Both fields must be identified
+before resolving the password. Once delivery can alter either field, an
+interruption is uncertain (exit 11). The backend checks the password target
+again after writing the username. A successful two-field replacement reports
+`fields-filled`. Windows sends a keyboard batch for the focused password
+field and reports `input-sent`. The caller owns navigation and submission.
 
 ### Desktop transport
 
@@ -164,15 +193,14 @@ Desktop input runs in-process in Rust. On Windows (`src/fill/desktop.rs`), the
 adapter verifies the foreground window PID (`GetForegroundWindow` and
 `GetWindowThreadProcessId`), thread focus state (`GetGUIThreadInfo`), and
 active modifier keys (`GetAsyncKeyState`), queries UI Automation (`IUIAutomation`)
-on a dedicated metadata-only MTA worker thread to verify that the focused
+on a dedicated MTA inspector thread to verify that the focused
 element is an enabled, writable `UIA_EditControlTypeId` (`IUIAutomationValuePattern`),
 revalidates element identity (`CompareElements`) after credential resolution,
 and delivers UTF-16 keystrokes in a single synchronous Win32 `SendInput`
 (`KEYEVENTF_UNICODE`) batch whose buffer is zeroized on drop. On macOS
 (`src/fill/macos_desktop.rs`), the adapter uses the Accessibility API and
 CoreGraphics events in-process; see [Desktop adapters](#desktop-adapters).
-Linux desktop input and Windows native control-value setters remain
-unimplemented design scope.
+Linux desktop input is outside this adapter.
 
 ## CLI and result contract
 
@@ -201,10 +229,10 @@ agentenv credential fill --capabilities --json
 agentenv credential fill --setup
 ```
 
-- A fill invocation requires `<NAME>` and `--backend <cdp|playwright|desktop>`
+- A direct field fill requires `<NAME>` and `--backend <cdp|playwright|desktop>`
   (unless `--capabilities` is passed). There is no inline secret value,
   print-value mode, or caller-supplied script option.
-- Only credentials permitting `environment` usage can be filled (`fill::check_fillable`).
+- Only credentials permitting `fill` or `environment` usage can be filled (`fill::check_fillable`).
   Credentials configured for `sudo` or `ssh-password` are rejected as a
   configuration error (exit code 2) before any transport setup or secret
   resolution.
@@ -215,11 +243,11 @@ agentenv credential fill --setup
   target/permission-dependent` in text) because UI Automation focus and
   UIPI integrity permissions depend on the target window at execution time. On
   macOS, `desktop` reports `compiled: true` and `available` equal to
-  agentenv's own Accessibility grant, checked as its own responsible process;
-  the detail says whether key events (`--input keys`) are also permitted, or
+  its own Accessibility grant in an unlocked session. When locked, the backend reports unavailable.
+  The detail says whether key events (`--input keys`) are also permitted, or
   that a sandbox withholds both. On Linux, `desktop` reports
   `compiled: false, available: false`.
-  `playwright` reports `compiled: false, available: false` on all platforms.
+  `playwright` reports whether the runtime and client package were discovered.
 - `--endpoint <URL>`, `--page-url <URL>`, `--page-match <exact|origin-path>`,
   `--context-index <N>`, repeatable `--frame-selector <CSS>`, and
   `--selector <CSS>` apply to browser backends (`cdp` and `playwright`) and are
@@ -310,7 +338,7 @@ Without `--json`, stdout prints:
 Credential '<name>' delivered through the <backend> backend (<effect>).
 ```
 
-`cdp` and macOS `desktop --input value` report `effect: "field-filled"`;
+For single fields, `cdp`, `playwright` and macOS `desktop --input value` report `field-filled`.
 Windows `desktop` and macOS `desktop --input keys` report `effect: "input-sent"`. Neither effect claims readback verification,
 form submission, or login success.
 
@@ -332,8 +360,8 @@ are:
 
 | Reason code | Condition |
 | --- | --- |
-| `backend-unavailable` | Backend is not compiled or not implemented in this build (`playwright`, or `desktop` on Linux), or agentenv could not re-execute itself as its own responsible process on macOS |
-| `permission` | The desktop target could not be inspected: no foreground window, or a UI Automation or thread-focus query failed (Windows); agentenv lacks Accessibility permission, or event-posting permission for `--input keys` (macOS) |
+| `backend-unavailable` | Missing Playwright dependencies, an unsupported desktop, a locked screen, or a failed macOS re-execution |
+| `permission` | The credential policy denies the destination or the desktop target could not be inspected. Windows checks the foreground window, UI Automation and thread focus. macOS checks Accessibility and, for `--input keys`, permission to post events. |
 | `connect-failed` | Endpoint that is not a loopback `http://` URL with a port, `/json/version` discovery failure or unusable WebSocket URL, WebSocket handshake failure, or a dropped or failing browser connection |
 | `version-unsupported` | `Browser.getVersion` reports a `protocolVersion` other than `1.3` |
 | `recording-conflict` | `Target.getDevToolsTarget` reports a DevTools window for the target page, or, on a browser without that method, any `devtools://` target is open anywhere in the browser |
@@ -358,12 +386,12 @@ are:
 
 ## Browser execution
 
-The browser coordinator sequence in `src/fill/mod.rs` and `src/fill/cdp/mod.rs`
+The CDP coordinator sequence in `src/fill/mod.rs` and `src/fill/cdp/mod.rs`
 runs in six steps. Steps 1 to 5 share a single monotonic deadline, and step 6
 has its own cleanup grace period:
 
 1. **Preflight and deadline setup:** Validate CLI arguments, verify that the
-   credential definition permits `environment` usage (`fill::check_fillable`),
+   credential definition permits `fill` or `environment` usage (`fill::check_fillable`),
    and start the monotonic timer (`--timeout-ms`, default 30s).
 2. **Connect and verify protocol:** Read `/json/version` from the loopback
    `http://` endpoint, open the `ws://` browser WebSocket it names on the same
@@ -427,43 +455,53 @@ after each fill. The client uses `Browser.getVersion`, `Target.getTargets`,
 creates or closes a target, context, or page. Note that Chrome and Chromium 136+ require a
 non-default `--user-data-dir` when launching with `--remote-debugging-port`.
 
-### Shared Playwright endpoint design (unimplemented)
+### Shared Playwright connection
 
-An ordinary `browserType.launchServer()` endpoint isolates browser contexts per
-client connection, so a helper connecting to it cannot see pages opened by the
-host's client.
-[Playwright context isolation](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/dispatchers/playwrightDispatcher.ts)
+An ordinary `browserType.launchServer()` endpoint isolates contexts per
+client. The caller supplies a loopback WebSocket from
+[`browser.bind()`](https://playwright.dev/docs/api/class-browser#browser-bind).
+The bridge connects with
+[`browserType.connect()`](https://playwright.dev/docs/api/class-browsertype#browser-type-connect).
+A one-shot loopback relay accepts only the expected upgrade request and
+refuses HTTP redirects. The bridge does not launch browsers or open pages.
 
-The designed Playwright integration targets a host-owned shared endpoint
-exposed through Playwright's public `browser.bind()` API (introduced in
-Playwright 1.59) over a loopback WebSocket and connected via
-`browserType.connect()`.
-[Browser binding API](https://playwright.dev/docs/api/class-browser#browser-bind),
-[Playwright connection documentation](https://playwright.dev/docs/api/class-browsertype#browser-type-connect)
-When implemented, the Playwright adapter will run in a version-checked Node.js
-companion under `adapters/browser/` using framed stdio pipes, a scrubbed
-environment (`NODE_OPTIONS`, `DEBUG`, `PWDEBUG`, and `PLAYWRIGHT_*` removed),
-and the same 6-step preflight, resolver, revalidation, and mutation-gate
-contract as CDP.
+The bridge starts with cleared environment variables except for system and
+temporary directory paths. Rust sends a length-prefixed target description
+through stdin and waits for `prepared`. The bridge checks the requested
+browser family, context, page, frames, visible editable fields and observable
+recording signals. After credential lookup Rust requests revalidation. Only
+a matching page, frame chain and DOM elements can produce `ready`. Rust
+checks its mutation gate before authorizing any edit. For a saved username,
+the bridge fills it and revalidates the retained elements before replying
+`username-filled`. Rust checks cancellation, the deadline and the credential
+expiration again before sending the length-prefixed password. The bridge
+fills the retained password field and disconnects. Rust accepts only fixed status
+tokens and discards child stderr. A failed or cancelled operation kills and
+reaps the child. Node and Playwright can make transient copies of the value.
+The host must keep tracing, HAR capture, video and screenshots off.
+
+The [shared-session tests](../../adapters/browser/test/bridge.test.mjs)
+exercise Chromium, Firefox and WebKit with two independent clients, including
+cancellation, timeout, field replacement, expiration during username entry,
+frame origins and redirect refusal.
 
 ## Desktop adapters
 
 | Adapter | Status | Target verification and delivery mechanism |
 | --- | --- | --- |
-| Windows focused input (`src/fill/desktop.rs`) | Implemented (`#[cfg(windows)]`) | Verifies foreground window PID (`GetForegroundWindow`, `GetWindowThreadProcessId`), active thread focus (`GetGUIThreadInfo`), and no pressed modifier keys (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`, `VK_LWIN`, `VK_RWIN`). Queries UI Automation (`CUIAutomation` on a dedicated metadata-only MTA worker thread `agentenv-uia-metadata`) to confirm the focused element is an enabled `UIA_EditControlTypeId` (`30004`) with a writable `IUIAutomationValuePattern` (`CurrentIsReadOnly == FALSE`) without calling `CurrentValue`. After confidential secret resolution, re-verifies foreground window, focused thread/HWND, modifier state, and UIA runtime element identity (`CompareElements`), crosses `Delivery::begin_mutation`, and sends a single synchronous `SendInput` batch of `KEYEVENTF_UNICODE` key-down/key-up pairs stored in a volatile-zeroized `InputBatch`. |
+| Windows focused input (`src/fill/desktop.rs`) | Implemented (`#[cfg(windows)]`) | Verifies foreground window PID (`GetForegroundWindow`, `GetWindowThreadProcessId`), active thread focus (`GetGUIThreadInfo`), and no pressed modifier keys (`VK_SHIFT`, `VK_CONTROL`, `VK_MENU`, `VK_LWIN`, `VK_RWIN`). Queries UI Automation (`CUIAutomation` on a dedicated MTA inspector thread `agentenv-uia-metadata`) to confirm the focused element is an enabled `UIA_EditControlTypeId` (`30004`) with a writable `IUIAutomationValuePattern` (`CurrentIsReadOnly == FALSE`) without calling `CurrentValue`. After confidential secret resolution, re-verifies foreground window, focused thread/HWND, modifier state, and UIA runtime element identity (`CompareElements`), crosses `Delivery::begin_mutation`, and sends a single synchronous `SendInput` batch of `KEYEVENTF_UNICODE` key-down/key-up pairs stored in a volatile-zeroized `InputBatch`. |
 | macOS Accessibility (`src/fill/macos_desktop.rs`) | Implemented (`#[cfg(target_os = "macos")]`) | Resolves the process (pid, or the single `NSRunningApplication` with the bundle identifier) and the element: the application's `AXFocusedUIElement`, or a depth-first search of its windows (optionally only the windows whose `AXTitle` equals `--window-title`, every one of them) for the single text input across those windows whose role class matches `--element-role` and whose `AXTitle`, `AXDescription`, `AXPlaceholderValue`, `AXIdentifier`, or static-text `AXTitleUIElement` equals `--element-label`. Validates element pid, role, `AXEnabled`, `AXValue` settability, and a non-empty `AXSize` without reading the value. An accessibility request that fails, as opposed to an attribute the element does not have, fails the operation: `target-ambiguous` during the search (uniqueness was not established) and `target-unfillable` during validation. Inspection runs on a blocking thread that checks the deadline and a release flag before each element and bounds every request by the remaining time (at most 5 s). After resolution, repeats the search and requires the same pid and a `CFEqual` element. `--input value` crosses `Delivery::begin_mutation` and calls `AXUIElementSetAttributeValue(AXValue)` once on the owning operation, then reports exit 11 instead of success if a cancellation signal arrived or the deadline passed during the call. `--input keys` checks for a cancellation signal and the deadline before each accessibility request and bounds each by the remaining time; it sets `AXFocused` on the owning operation, confirms the application's focused element is the target, selects existing content through `AXNumberOfCharacters` and `AXSelectedTextRange`, refuses held modifiers, checks focus again, then crosses the gate and posts zeroized UTF-16 chunks of at most 16 units with `CGEventPostToPid`, 5 ms apart, rechecking cancellation, the deadline, and focus before every later chunk (`cancelled`, `timeout`, or `target-changed`, exit 11), followed by a 200 ms settle. A focus change between the last check and event dispatch is not detected. |
 | Linux X11 / Wayland focused input | Designed, not implemented | Expected foreground PID and toolkit/AT-SPI focus verification (or Wayland `org.freedesktop.portal.RemoteDesktop` + `libei` session); returns `backend-unavailable` on Linux builds. |
-| Native control setters on Windows and Linux | Designed, not implemented | Explicit accessible control targeting via Windows `IUIAutomationValuePattern::SetValue` or Linux AT-SPI `EditableText` without keyboard simulation; macOS provides this through `--input value`. |
+| Native username setter on Windows | Implemented for saved logins | The UI Automation worker sets the ordinary username through `IUIAutomationValuePattern::SetValue` while the password control remains focused. |
 
 On Windows (`src/fill/desktop.rs`), UI Automation calls can block when the
 target window stopped pumping messages or belongs to a higher-integrity (UIPI)
 process. Running COM/UIA inspection on an isolated MTA worker thread that
-receives only target metadata and timeouts—never the resolved `Secret`—keeps the
+receives only targeting metadata and an optional ordinary username keeps the
 monotonic operation deadline enforceable before the mutation gate. If
 `SendInput` returns `0` or fewer events than the UTF-16 batch length (for
 example, when blocked by UIPI against an elevated target window), the adapter
-probes `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` to include an elevation
-hint when `ERROR_ACCESS_DENIED` is present and returns `delivery-failed` after
+returns `delivery-failed` after
 the mutation gate (exit code 11).
 
 Target checks prevent ordinary focus mistakes (such as typing into a browser
@@ -550,8 +588,8 @@ in a sandbox, so a Codex agent requests escalated permission for the
 (`src/credential/resolver.rs`, `src/credential/resolver/windows.rs`) with
 `sudo` execution using `ResolutionStage::Fill`:
 
-- Only credentials whose `usages` include `environment` are admitted; `sudo`
-  and `ssh-password` credentials fail preflight with exit code 2.
+- Filling requires `fill` or `environment` usage. Authentication and
+  stdin-only credentials fail preflight with exit code 2.
 - `keychain` and `command` credentials resolve inside the isolated
   `--agentenv-resolver` child process under the remaining `--timeout-ms`
   budget; `env` credentials resolve in-process.
@@ -627,25 +665,15 @@ their own DOM or control state to assert exact delivery.
   unresponsive windows are not exercised by this lab
   ([windows-port.md](windows-port.md)).
 
-## Open design questions for unimplemented backends
+## Open desktop questions
 
-1. **Playwright shared-endpoint lifecycle and recording signals:** Before
-   enabling `--backend playwright`, verify `browser.bind()` +
-   `browserType.connect()` across Chromium, Firefox, and WebKit with two
-   independent clients (host opens the page, helper attaches and fills without
-   creating a context, and the host session remains usable after helper
-   disconnect, timeout, and error), and determine which recording states can be
-   detected read-only on a shared Playwright connection.
-2. **Playwright companion packaging:** Finalize the compiled asset layout under
-   `adapters/browser/`, supported Node.js version range, and atomic
-   install/rollback integration with `src/update/`.
-3. **Linux X11 desktop focus metadata:** Determine which AT-SPI / X11
+1. **Linux X11 desktop focus metadata:** Determine which AT-SPI / X11
    toolkit focus reporting can be verified reliably before sending keystrokes
    without reading the control's current value.
-4. **macOS web content and Electron:** Measure whether the `AXValue` setter
+2. **macOS web content and Electron:** Measure whether the `AXValue` setter
    reaches application state in Chromium-based applications, and whether their
    password inputs report `AXNumberOfCharacters` for `--input keys`.
-5. **Wayland target identification:** Evaluate `org.freedesktop.portal.RemoteDesktop`
+3. **Wayland target identification:** Evaluate `org.freedesktop.portal.RemoteDesktop`
    + `libei` alongside AT-SPI on GNOME and KDE to determine whether the
    foreground PID and focused text control can be verified before input; keep
    Wayland desktop input disabled where target identity cannot be established.

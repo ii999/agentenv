@@ -79,7 +79,9 @@ pub(super) fn execute(args: KeychainArgs, json: bool) -> Result<Output, AppError
                         report.helper.display(),
                         report.revision,
                         if report.revision < macos::DELETE_REVISION {
-                            "; credential deletion needs 'agentenv keychain setup --replace-helper'"
+                            ", upgrade the helper for deletion and migration"
+                        } else if report.revision < macos::CREATE_REVISION {
+                            ", upgrade the helper for migration"
                         } else {
                             ""
                         },

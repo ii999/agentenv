@@ -187,12 +187,20 @@ pub(crate) fn connect(name: &str, expected_server: u32) -> io::Result<NamedPipeC
 /// Retain the process handle while inspecting it so the process id cannot be
 /// recycled into a different process during authorization.
 pub(crate) fn verify_process(pid: u32, parent: u32, executable: &Path) -> io::Result<OwnedHandle> {
-    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
-    if parent_pid(pid)? != parent {
+    let (process, actual) = process_image(pid)?;
+    if parent_pid(pid)? != parent || actual != std::fs::canonicalize(executable)? {
         return Err(denied());
     }
+    Ok(process)
+}
+
+pub(crate) fn process_image(pid: u32) -> io::Result<(OwnedHandle, PathBuf)> {
+    // SAFETY: query-only access to the given process, retaining ownership
+    // while its image name is checked.
+    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     let mut path = vec![0u16; 32768];
     let mut size = path.len() as u32;
+    // SAFETY: the retained handle is valid and size is the writable UTF-16 capacity.
     if unsafe {
         QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut size)
     } == 0
@@ -201,11 +209,7 @@ pub(crate) fn verify_process(pid: u32, parent: u32, executable: &Path) -> io::Re
     }
     path.truncate(size as usize);
     let actual = std::fs::canonicalize(PathBuf::from(OsString::from_wide(&path)))?;
-    let expected = std::fs::canonicalize(executable)?;
-    if actual != expected {
-        return Err(denied());
-    }
-    Ok(process)
+    Ok((process, actual))
 }
 
 pub(crate) fn parent_pid(pid: u32) -> io::Result<u32> {

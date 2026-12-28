@@ -26,7 +26,7 @@ impl Drop for Helper {
 fn operation_of(request: &Request) -> KeychainOperation {
     match request {
         Request::Read { .. } => KeychainOperation::Read,
-        Request::Store { .. } => KeychainOperation::Store,
+        Request::Store { .. } | Request::Create { .. } => KeychainOperation::Store,
         Request::Status => KeychainOperation::Status,
         Request::Unlock => KeychainOperation::Unlock,
         Request::Delete { .. } => KeychainOperation::Delete,
@@ -118,7 +118,7 @@ fn exchange_with(
     let incomplete = || {
         KeychainFailure::new(
             match request {
-                Request::Store { .. } => KeychainReason::StoreUnconfirmed,
+                Request::Store { .. } | Request::Create { .. } => KeychainReason::StoreUnconfirmed,
                 Request::Delete { .. } => KeychainReason::DeleteUnconfirmed,
                 _ => KeychainReason::Transport,
             },
@@ -171,20 +171,51 @@ pub(crate) fn store(service: &str, account: &str, secret: &Secret) -> Result<(),
     }
 }
 
-/// Deletes a stored item through a helper that serves deletion. An older
-/// installed helper is refused before any request is sent, because it would
-/// reject the unknown operation without a structured reply.
-pub(crate) fn delete(service: &str, account: &str) -> Result<StoredDeletion, KeychainFailure> {
+/// Older helpers close the transport on unknown operations. Reject a
+/// request they do not support before sending any payload.
+fn require_revision(
+    minimum: u32,
+    operation: KeychainOperation,
+) -> Result<InstalledHelper, KeychainFailure> {
     let installed = acquire()?;
     let revision = installation::helper_revision(&installed.path).map_err(|_| {
         KeychainFailure::new(KeychainReason::HelperInvalid, KeychainOperation::Connect)
     })?;
-    if revision < protocol::DELETE_REVISION {
+    if revision < minimum {
         return Err(KeychainFailure::new(
             KeychainReason::HelperOutdated,
-            KeychainOperation::Delete,
+            operation,
         ));
     }
+    Ok(installed)
+}
+
+pub(crate) fn create(
+    service: &str,
+    account: &str,
+    secret: &Secret,
+) -> Result<bool, KeychainFailure> {
+    let installed = require_revision(protocol::CREATE_REVISION, KeychainOperation::Store)?;
+    let response = exchange_with(
+        installed,
+        Request::Create {
+            service: service.into(),
+            account: account.into(),
+        },
+        Some(secret),
+    )?;
+    match response.metadata {
+        Reply::Stored => Ok(true),
+        Reply::Occupied => Ok(false),
+        _ => Err(KeychainFailure::new(
+            KeychainReason::StoreUnconfirmed,
+            KeychainOperation::Store,
+        )),
+    }
+}
+
+pub(crate) fn delete(service: &str, account: &str) -> Result<StoredDeletion, KeychainFailure> {
+    let installed = require_revision(protocol::DELETE_REVISION, KeychainOperation::Delete)?;
     let response = exchange_with(
         installed,
         Request::Delete {

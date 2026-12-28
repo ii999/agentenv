@@ -133,6 +133,9 @@ pub(super) fn serve() -> Result<(), AppError> {
             let result = match result {
                 Ok(secret) => {
                     pipe.write_u8(STATUS_OK).await.map_err(|_| failure())?;
+                    pipe.write_all(&expiry_bytes(&secret))
+                        .await
+                        .map_err(|_| failure())?;
                     pipe.write_u16(secret.as_str().len() as u16)
                         .await
                         .map_err(|_| failure())?;

@@ -243,6 +243,7 @@ fn native_helper_preserves_values_and_setup_and_classifies_lock_and_store_failur
             account: "fixture".into(),
         },
         inject_as: Some("AGENTENV_SYNTHETIC_TOKEN".into()),
+        policy: Default::default(),
         usages: vec![agentenv::config::CredentialUsage::Environment],
     };
     let resolution = tokio::runtime::Runtime::new()
@@ -285,6 +286,50 @@ fn native_helper_preserves_values_and_setup_and_classifies_lock_and_store_failur
 }
 
 #[test]
+fn native_migration_preserves_an_occupied_destination_and_can_resume_after_a_lost_ack() {
+    let _interaction = KEYCHAIN_INTERACTION
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let _no_ui = SecKeychain::disable_user_interaction().unwrap();
+    let fixture = Fixture::new();
+    success(&fixture.setup(false));
+    success(&fixture.store("first-synthetic", false));
+    let migrate = [
+        "credential",
+        "migrate",
+        "fixture",
+        "--to",
+        "keychain",
+        "--service",
+        "agentenv-test-native-helper",
+        "--account",
+        "migrated",
+    ];
+    let original = fs::read(&fixture.config).unwrap();
+    let unconfirmed = fixture
+        .command(&migrate)
+        .env("AGENTENV_TEST_KEYCHAIN_DROP_STORE_REPLY", "1")
+        .output()
+        .unwrap();
+    assert_eq!(unconfirmed.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&unconfirmed.stderr).contains("did not confirm"));
+    assert!(fs::read(&fixture.config).unwrap() == original);
+
+    success(&fixture.store("other-synthetic", false));
+    let conflict = fixture.run(&migrate);
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("destination"));
+    assert!(fs::read(&fixture.config).unwrap() == original);
+
+    success(&fixture.store("first-synthetic", false));
+    success(&fixture.run(&migrate));
+    assert!(fs::read_to_string(&fixture.config)
+        .unwrap()
+        .contains("migrated"));
+    success(&fixture.run(&["credential", "check", "fixture"]));
+}
+
+#[test]
 fn credential_remove_deletes_the_native_item_through_the_helper() {
     let _interaction = KEYCHAIN_INTERACTION
         .lock()
@@ -295,7 +340,10 @@ fn credential_remove_deletes_the_native_item_through_the_helper() {
     let status = fixture.run(&["keychain", "status", "--json"]);
     success(&status);
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["helper"]["details"]["revision"], 2);
+    assert_eq!(
+        status["helper"]["details"]["revision"],
+        agentenv::macos::CREATE_REVISION
+    );
 
     success(&fixture.store("native-remove-value", false));
     success(&fixture.run(&["unset", "token"]));

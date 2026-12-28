@@ -69,6 +69,24 @@ pub fn credentials_text(credentials: &[CredentialView]) -> String {
             credential.inject_as.as_deref().unwrap_or("none"),
             credential.summary.status
         ));
+        if let Some(date) = &credential.expires_at {
+            output.push_str(&format!("  Expires at {date}\n"));
+        }
+        if credential.lease {
+            output.push_str("  Fresh lease on each use\n");
+        }
+        if let Some(fill) = &credential.fill {
+            output.push_str(&format!(
+                "  Fill destinations: {}\n",
+                fill.origins
+                    .iter()
+                    .chain(&fill.bundle_ids)
+                    .chain(&fill.executables)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
     }
     output
 }
@@ -153,14 +171,19 @@ pub fn profiles_json(version: i64, profiles: &[ProfileListing]) -> JsonValue {
 pub fn credentials_json(version: i64, credentials: &[CredentialView]) -> JsonValue {
     json!({
         "version": version,
-        "credentials": credentials.iter().map(|credential| json!({
+        "credentials": credentials.iter().map(|credential| { let mut row = json!({
             "name": credential.summary.name,
             "provider": credential.summary.provider,
             "status": credential.summary.status.json_token(),
             "description": credential.description,
             "inject_as": credential.inject_as,
             "usages": credential.usages,
-        })).collect::<Vec<_>>(),
+        });
+        if let Some(date) = &credential.expires_at { row["expires_at"] = json!(date); }
+        if credential.lease { row["output"] = json!("json"); }
+        if let Some(fill) = &credential.fill { row["fill"] = json!(fill); }
+        row
+        }).collect::<Vec<_>>(),
     })
 }
 

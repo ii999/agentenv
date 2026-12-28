@@ -89,12 +89,12 @@ in `~\.agents\skills\agentenv`. The matching switches are `-ClaudeSkills`,
 ### Manual download
 
 ```bash
-base=https://github.com/ii999/agentenv/releases/download/v0.8.0
-curl -fsSLO "$base/agentenv-v0.8.0-aarch64-apple-darwin.tar.gz"
+base=https://github.com/ii999/agentenv/releases/download/v0.9.0
+curl -fsSLO "$base/agentenv-v0.9.0-aarch64-apple-darwin.tar.gz"
 curl -fsSLO "$base/SHA256SUMS"
 shasum -a 256 --check --ignore-missing SHA256SUMS
-tar -xzf agentenv-v0.8.0-aarch64-apple-darwin.tar.gz
-install -m 755 agentenv-v0.8.0-aarch64-apple-darwin/agentenv* ~/.local/bin/
+tar -xzf agentenv-v0.9.0-aarch64-apple-darwin.tar.gz
+install -m 755 agentenv-v0.9.0-aarch64-apple-darwin/agentenv* ~/.local/bin/
 ```
 
 Substitute the archive name for your platform from the table above. On Linux,
@@ -120,6 +120,18 @@ development checkout, build the executable bundle with `cargo build --bins`
 and run `target/debug/agentenv keychain setup`. Credential access uses the fixed
 installed helper while development builds of the CLI can change. A CLI-only
 build does not supply the required credential helper.
+
+To check a development build, run these commands from the repository root.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features test-support -- -D warnings
+cargo test --locked --features test-support --no-fail-fast
+```
+
+The [browser integration tests](adapters/browser/README.md) use isolated
+local pages and exercise the optional Playwright dependency.
 
 ### Update
 
@@ -205,13 +217,13 @@ an ordinary locked-Keychain error.
 
 The helper reports an operation revision, which `agentenv keychain status`
 shows. Revision 1 helpers, installed by agentenv 0.7.0 and earlier, read and
-store credentials. Revision 2 adds the deletion behind
-`credential remove --delete-stored`. A preserved revision 1 helper keeps
-serving reads and stores after an update; only deletion is refused, with a
-pointer to `agentenv keychain setup --replace-helper`. If you would rather not
-reauthorize existing items, delete the value in Keychain Access instead and
-run `credential remove` without `--delete-stored`. `--from <file>` selects a helper candidate
-from another complete release or source build; invalid explicit input fails.
+store credentials. Revision 2 adds deletion for
+`credential remove --delete-stored`. Revision 3 adds create-only storage for
+`credential migrate`. Existing helpers keep their supported operations after
+an update. If you need a newer operation, upgrade the helper explicitly with
+`agentenv keychain setup --replace-helper`. macOS may request authorization
+again for existing items. The `--from <file>` option selects the helper from
+another complete release or source build. An invalid candidate is rejected.
 
 Helper state lives in `$XDG_DATA_HOME/agentenv/macos-keychain`, or
 `~/.local/share/agentenv/macos-keychain` when that optional variable is unset.
@@ -357,8 +369,7 @@ agentenv project revoke
 An untrusted file produces one stderr notice for ordinary commands and has no
 effect on profile selection.
 
-Most failing JSON commands leave stdout empty. `agentenv project status --json`
-is the exception: it writes its JSON report to stdout for status `5`
+Read the JSON report from `agentenv project status --json` even on status `5`
 (untrusted, invalid, or unavailable project trust) and status `6`
 (requirements are unsatisfied or cannot be checked). A status `2`
 infrastructure failure still leaves stdout empty.
@@ -366,7 +377,68 @@ infrastructure failure still leaves stdout empty.
 Use `--no-project`, or set `AGENTENV_NO_PROJECT` to a non-empty value, to skip
 discovery for an ordinary invocation. The bypass does not apply to `agentenv
 project status`, `agentenv project allow`, or `agentenv project revoke`; those
-commands always discover the nearest project file.
+commands always discover the nearest project file. `project setup` also uses
+the nearest file. `project init` creates a new file in the working directory.
+
+### Setting up a project
+
+Create a selection-only file with the profile and field names the project
+requires. Each `--require` adds an entry or one of its fields. A reason
+applies to all fields of the same entry. Existing files are never overwritten.
+
+```bash
+agentenv project init --profile work --require llm.model --require llm.credential \
+  --reason 'llm=Generate documentation with the team model.'
+agentenv project status --json
+```
+
+Review the file before running `agentenv project allow`. Initialization
+does not grant approval. After approval, `agentenv project setup --json`
+lists missing fields, candidate local entries with matching fields, and
+shallow credential status. It makes no edits until you supply choices.
+
+```bash
+agentenv project setup --from llm=development.llm
+```
+
+This copies the whole local entry, including its mappings and references,
+into a missing entry in the selected profile. Review the source before
+choosing it. You can instead supply individual fields and bind an existing
+credential by name.
+
+```bash
+agentenv project setup --set llm.model=company-model --bind llm.credential=company_llm
+agentenv doctor --project --resolve --json
+```
+
+Use `--set-json PATH=JSON` for typed fields. If the profile is missing,
+add `--profile work --create-profile "Team projects."` to the setup command.
+This can create the private configuration file on first use. The entire edit
+must validate before publication, and setup refuses to replace existing
+fields. Setup checks that the project is still approved before saving the
+user file, then checks the requirements again. Exit 6 can mean that the requested edits succeeded but
+another field or a credential still needs attention. Check `applied` in the
+JSON report before repeating an edit.
+
+### Diagnosing configuration
+
+```bash
+agentenv doctor --json
+agentenv doctor --project
+agentenv doctor --with llm --with ci --resolve --json
+```
+
+`doctor` checks the file, project trust, profile selection, declared
+requirements and credentials referenced by the active profile. It checks
+ordinary entries individually. `--project` limits the inspection to entries
+required by an approved project. Repeated `--with` selects a single combined
+run plan so cross-entry collisions are visible. These two scopes are exclusive.
+
+By default a keychain definition or discoverable provider executable is only
+`configured`. Use `--resolve` to access those providers and check whether they
+return a usable value. This can run commands or open authorization windows.
+It does not contact a service to test the credential. A failed diagnostic
+returns a nonzero exit code and still supplies its checks in JSON.
 
 ## Privileged command execution
 
@@ -533,14 +605,12 @@ Current compatibility evidence is deliberately limited and is recorded in
 ## Credential filling
 
 `credential fill` delivers one credential into a destination without printing
-it. The agent keeps using its own browser automation to navigate and submit;
-agentenv only writes the value into the one field the agent names. This
-release ships the Chrome DevTools Protocol (CDP) backend, which attaches to an
-existing Chromium-family browser through its loopback remote debugging port.
-The desktop backend fills native applications: on macOS through the
-Accessibility API, and on Windows through UI Automation and native Unicode
-input. The Playwright backend and the Linux desktop adapter are not included;
-`--capabilities` reports what the installed binary can do.
+it. A saved login can also fill the username. The caller navigates to the
+destination and submits the form. CDP attaches to an existing Chromium
+browser, while Playwright connects to an existing shared browser session.
+Native input uses macOS Accessibility or Windows UI Automation and Unicode
+input. Linux desktop input is unavailable. Run `--capabilities` to inspect
+the installed backends.
 
 ```bash
 agentenv credential fill --capabilities --json
@@ -553,8 +623,8 @@ agentenv credential fill portal_password --backend cdp \
   --frame-selector 'iframe#auth' --selector 'input[name=password]' --json
 ```
 
-The browser must expose a remote debugging port on loopback, for example
-Chrome, Chromium, or Edge started with `--remote-debugging-port=9222`. Chrome
+For CDP the browser must expose a remote debugging port on loopback. For example,
+start Chrome, Chromium or Edge with `--remote-debugging-port=9222`. Chrome
 and Chromium 136 and later refuse remote debugging on the default profile, so
 start the browser with a dedicated `--user-data-dir` as well. Browser
 automation tools that already drive a Chromium through CDP can pass their
@@ -588,8 +658,8 @@ between fails rather than filling a different element. The connection is then
 closed; the browser, its pages, and other clients' sessions are left as they
 were.
 
-Only credentials that permit `environment` usage can be filled; sudo and SSH
-passwords are refused before resolution. The value must be a single line of
+Credentials with `fill` or `environment` usage can be filled. The CLI refuses
+sudo and SSH passwords before resolution. The value must be a single line of
 UTF-8 of at most 8,192 bytes, preserved exactly including spaces; control
 characters, the U+2028/U+2029 line separators, and the U+202A–U+202E and
 U+2066–U+2069 bidirectional controls are rejected as `value-unsupported`. A
@@ -615,6 +685,85 @@ delivered value. Inspect the field before retrying an `11`; never
 retry automatically. The whole operation, including credential lookup and any
 keychain authorization dialog, runs under one deadline of `--timeout-ms`
 (default 30,000, at most 300,000).
+
+### Saved logins and allowed destinations
+
+A `fill` credential needs no environment name. The example below limits it to
+a web origin and a macOS application. Store the password with
+`agentenv credential set portal_password` after defining it.
+
+```toml
+[credentials.portal_password]
+description = "Employee portal password."
+provider = "keychain"
+service = "agentenv"
+account = "portal"
+usages = ["fill"]
+
+[credentials.portal_password.fill]
+origins = ["https://portal.example"]
+bundle_ids = ["com.example.Portal"]
+
+[profiles.work.portal]
+description = "Employee portal."
+kind = "login"
+url = "https://portal.example/login"
+username = "alice"
+password = "credential://portal_password"
+fields = { username = "#username", password = "#password" }
+```
+
+```bash
+agentenv credential fill --with portal --backend cdp --endpoint http://127.0.0.1:9222 --json
+```
+
+Use a URL and CSS selectors for web logins. Set `frame_selectors` to the
+ordered list of iframe selectors when needed. Omit both username properties
+to fill only the password. The backend checks both fields before requesting
+the password. Two successful replacements report `fields-filled`. A failure
+after the first write can leave the username in place and returns exit 11.
+No fill submits the form or confirms authentication.
+
+To save an application login, replace `url` with one of these destinations.
+The fields table holds exact application control names.
+
+- On macOS, set `bundle_id` and optionally `window_title`. Use the labels
+  of a text field and a secure text field. Run
+  `agentenv credential fill --with portal_app --backend desktop`.
+- On Windows, set `executable` to the absolute path of the program. Use UI
+  Automation names or automation IDs. Focus the empty password field and pass
+  `--expect-pid PID`. The username uses the writable Value pattern. Password
+  delivery reports `input-sent`.
+
+Without a `fill` table, any supported destination can be selected. With one,
+each selected destination must appear in its list. Omitted lists allow no
+targets of that type. Web origins compare scheme, host and port across the
+page and the selected frame chain. List each allowed origin explicitly.
+`bundle_ids` identifies macOS applications even when selecting by PID.
+`executables` lists absolute Windows application paths. These checks guard
+against mistakes by a caller that controls the local configuration.
+
+### Playwright shared sessions
+
+The browser host must expose a loopback WebSocket from `browser.bind()`.
+A separate browser server that isolates each client's contexts cannot share
+the host's open pages. Use Node.js 24 or newer and a trusted installation of
+`playwright-core` 1.59 or newer in the 1.x series, matching the host's major
+and minor version. Set `AGENTENV_PLAYWRIGHT_CORE` to the absolute directory
+containing that package's `package.json`. The default is
+`node_modules/playwright-core` inside the platform's default agentenv
+configuration directory. The bridge is embedded in the CLI and updates with it.
+
+```bash
+agentenv credential fill --with portal --backend playwright --browser chromium \
+  --endpoint "$SHARED_BROWSER_ENDPOINT" --json
+```
+
+Choose `chromium`, `firefox` or `webkit`. Direct single-field fills use the
+same page, frame and selector flags as CDP. Keep recording off. The backend
+can detect a video handle or DevTools page exposed by the host, but it cannot
+reliably observe recording in another client. It disconnects after filling
+and leaves the host's pages open.
 
 ### Windows focused input
 
@@ -775,6 +924,12 @@ for confirmation and create it before continuing.
 
 ### Finding injection target names
 
+To find an entry from the names an SDK expects, use
+`agentenv find --provides OPENAI_API_KEY --provides OPENAI_BASE_URL --json`.
+Each match supplies every requested target on its own. Add `--all-profiles`
+to compare alternatives without changing the active profile. Plain text
+`find` retains its field and description search.
+
 Use `agentenv credential list --json` to see each credential's default
 environment target in its `inject_as` member. For an entry that contains a
 credential reference, inspect the `reference` member of its JSON output from
@@ -830,7 +985,7 @@ named by the first path segment, which is how a new entry is created in one
 command. An unknown profile is an error from every selection source;
 `--create-profile <text>` together with an explicit `--profile <name>`
 creates the profile with that description and never uses a project pin. `unset`
-removes one field or table. Write commands have no `--json` output mode.
+removes one field or table. These three write commands do not support `--json`.
 
 Every write is validated as a whole file before anything touches disk: a
 mutation whose result would not pass `agentenv validate`'s schema rules is
@@ -848,7 +1003,14 @@ Credential commands are:
 
 ```bash
 agentenv credential list --json
-agentenv credential check <name>
+agentenv credential list --unused --json
+agentenv credential list --shared --json
+agentenv credential list --expiring 7d --json
+agentenv credential refs <name> --json
+agentenv credential check <name> [--min-ttl 30m] [--json]
+agentenv credential rename <name> <new-name>
+agentenv credential migrate <name> --to keychain [--service <service>] [--account <account>]
+agentenv credential rotate <name> [--ttl 2h] [--input dialog --json]
 agentenv credential set <name>
 agentenv credential set <name> --input dialog --json
 agentenv credential set <name> --input terminal
@@ -860,7 +1022,7 @@ agentenv credential add <name> --description "<text>" --provider command \
     --argv <arg> [--argv <arg> ...] --inject-as <ENV>
 agentenv credential add <name> --description "<text>" --provider keychain \
     --service <service> --account <account> --usage sudo [--usage ssh-password]
-agentenv credential update <name> --usage <environment|sudo|ssh-password> \
+agentenv credential update <name> --usage <environment|stdin|fill|sudo|ssh-password> \
     [--usage <purpose> ...] [--inject-as <ENV>]
 agentenv credential remove <name> [--delete-stored [--yes]]
 agentenv credential fill --capabilities --json
@@ -967,8 +1129,12 @@ its existing behavior when `--input` is omitted: read stdin to EOF and remove
 one trailing LF or CRLF. Explicit `--input terminal` requires a terminal and
 refuses tool pipes.
 
-`credential update` replaces only the permitted-purpose metadata and validates
-the whole file before writing; it never resolves or changes the saved value.
+`credential update` edits permitted usages, fill destinations or expiration
+without reading or changing the stored value. With `--usage`, specify the full
+new list and include `--inject-as` for environment use. The flags
+`--allow-origin`, `--allow-bundle-id` and `--allow-executable` are repeatable on
+`add` and `update`. Supplying any of them replaces the entire destination list.
+Use `--clear-fill-policy` to remove destination restrictions explicitly.
 
 `credential remove` deletes a credential definition from the config file. It
 refuses while any profile entry still references the credential, including a
@@ -999,10 +1165,64 @@ already absent is reported and the definition is still removed. On macOS,
 deletion needs credential helper revision 2 or later; see
 [macOS Keychain access](#macos-keychain-access).
 
-`credential fill` delivers a credential into a browser field; see
-[Credential filling](#credential-filling).
-`credential list --json` reports an additive `usages` array and always includes
-`inject_as`, which is `null` for authentication-only definitions.
+### Credential references, migration and rotation
+
+`credential refs NAME` lists each referencing profile and field, its use,
+the effective environment target when applicable, and other definitions that
+read the same platform keychain item. `credential list --shared` selects
+definitions with such aliases. `--unused` means no profile entry references
+the name. Direct fills, session grants and stdin runs still work by name.
+Neither filter deletes anything.
+
+`credential rename` changes the name and all recognized references in a
+single validated write, including login and sudo entries. Overrides such as
+`?as=TOKEN` survive. Update any external scripts that address the old name.
+
+`credential migrate NAME --to keychain` copies the current value and switches
+the definition to that item. Service defaults to `agentenv` and account to
+the credential name. An occupied destination must already contain the same
+value, and another definition cannot own it. The original source is retained.
+On macOS, helper revision 3 or later creates the destination without replacing
+an existing item. Windows checks for an existing item under the configuration
+writer lock. Avoid concurrent writes to the same destination from another
+configuration or application during migration. If the config cannot be
+published after storage, inspect both locations. A matching copy can be
+reused on retry. Migrating a renewable value keeps the issued expiration
+and stops automatic refresh for that definition.
+
+`credential rotate` stores a replacement that you obtain from the service.
+It does not revoke or reissue a service token. Use the same input modes as
+`credential set`. If other definitions share the item, inspect them and
+specify `--shared` to replace their common value. Before saving, rotation
+checks the new value against the authentication, explicit fill and saved
+login requirements of every definition sharing the item. An invalid entry
+leaves the stored value and expiration unchanged. Expiration changes apply
+only to the named definition after a confirmed save. If this metadata write
+fails, the replacement has already been stored.
+
+### Short-lived credentials
+
+Use `--ttl 30m` or `--expires-at 2030-01-02T15:04:05Z` on `add`, `update`
+or `rotate`. Durations take a positive integer and one of `s`, `m`, `h` or
+`d`. Expiration is stored as an absolute timestamp. Use `--clear-expiry` on
+`update` or `rotate` to remove the local cutoff. The CLI checks expiry
+before handing out the credential. It cannot revoke values already delivered.
+
+`credential list --expiring` includes expired definitions and those with a
+configured cutoff within seven days. Supply another window as needed.
+`credential check NAME --min-ttl 30m --json` requires a known remaining
+lifetime of at least 30 minutes. Inspect `status` and `reason` even on
+failure. For example, `missing`, `locked`, `access-denied`, `expired`,
+`too-short` and `unknown` require different remedies. Use the same
+`--min-ttl` on `run` to enforce the requirement on the actual values issued.
+
+For a renewable command provider, set `output = "json"` or add
+`--output json` to `credential add`. The command obtains a current lease
+each time and returns one JSON object with a nonempty UTF-8 string `value`
+and an RFC 3339 string `expires_at` on its private stdout. The envelope
+is limited to 64 KiB. There is no persistent token cache. The earlier of
+the returned expiry and the configured cutoff wins. Shallow commands do
+not invoke a provider to discover a dynamic expiration.
 
 ## Providers
 
@@ -1020,6 +1240,8 @@ Prefer `keychain` or `command` for local development:
   provider must emit only the password bytes, with no CR, LF, or NUL. For
   `credential fill`, the provider is confidential and noninteractive in the
   same way, but one trailing newline is stripped as for environment injection.
+  JSON checks, resolved diagnostics, migration, leases and providers selected
+  for stdin delivery run without inherited stdin or stderr.
 - `env` is useful for CI and already-managed shells. Its value is readable by
   any process that inherits the environment, including an agent process, so it
   is a weaker choice for local use.
@@ -1036,12 +1258,46 @@ inject_as = "OPENAI_API_KEY"
 
 ## Running with injected values
 
-Use at least one `--with` entry and place the target after `--`:
+Select entries with `--with` and place the target after `--`.
 
 ```bash
 agentenv run --with llm -- llm-client request
 agentenv run --with llm --with kubernetes -- deploy-tool sync
 ```
+
+Preview a combination without executing a provider or launching the target.
+
+```bash
+agentenv run --with llm --with kubernetes --plan --json
+agentenv run --pure --keep AWS_REGION --with llm --plan
+```
+
+The plan identifies the selected profile and its source, mappings, shallow
+credential status, overrides of inherited variables, missing keeps and entries
+that contribute no variables. The report omits ordinary and credential values.
+A valid plan can still have a missing credential. If the selected profile is
+missing, the JSON plan includes the diagnostic and the command exits with
+status 3. Injection conflicts return a failed plan with exit status 4. The optional target and its
+arguments are never run or echoed by a preview.
+
+To grant a named environment credential to one command without creating an
+entry, use `--session NAME`. This uses its default injection name for this
+launch only. For a CLI accepting a credential on stdin, use `--stdin-from`.
+
+```bash
+agentenv run --pure --session cloud_token --min-ttl 30m -- deploy-tool sync
+agentenv run --pure --stdin-from docker_token -- docker login --username alice --password-stdin
+```
+
+`--stdin-from` sends the exact issued bytes to a pipe and closes it.
+`--stdin-newline` appends one LF. There is no environment mapping for this
+input unless you separately select it with `--with` or `--session`. A
+credential can have `usages = ["stdin"]` without an `inject_as`. The
+`environment` usage also permits stdin and fill for existing workflows.
+Use `--pure` if the provider's source variable must stay out of the inherited
+environment. Authentication credentials cannot be granted to these consumers.
+The wrapper waits for a stdin target and preserves its status. A successful
+target with an unconfirmed write returns a credential failure.
 
 Before launching the target, `run` builds and checks the complete injection
 plan. It collects credential references and values declared by the entry's
@@ -1057,7 +1313,7 @@ provider, and does not launch the target. Injected variables override matching
 variables inherited from the `agentenv` process; inherited variables by
 themselves are never conflicts.
 
-The target receives its normal standard input, output, and error streams.
+The target receives the original streams except when `--stdin-from` replaces stdin.
 `agentenv` does not capture or rewrite them, and the target's exit status
 is returned to the caller. A target that cannot be executed returns exit code
 `127`.
@@ -1167,22 +1423,20 @@ platform credential store — and unrestricted network access. Credential
 resolution is unchanged by `--pure`: a `command` provider's subprocess keeps
 the full parent environment.
 
-`credential set` writes the entered value to the selected platform credential
-store. Its terminal editor hides input by default; F2 or Ctrl+R deliberately
+Both `credential set` and `credential rotate` write the entered value to the
+platform credential store. The terminal editor hides input by default. F2 or Ctrl+R deliberately
 reveals the entered value in the terminal. Terminal recording or screen capture
 can retain that preview, and hiding it again cannot erase those recordings.
-Other commands never print a resolved credential, and no command writes a
-credential value to the configuration file.
+The CLI never prints a resolved credential or writes its value to the configuration file.
 
-The write commands (`init`, `set`, `unset`, `credential add`) widen the CLI's
-surface deliberately: the config file, which was always hand-editable, is now
-also CLI-writable. A caller able to invoke `agentenv` can rewrite injection
+A caller able to invoke `agentenv` can rewrite injection
 topology — point an entry's `credential` reference at a different defined
 credential, add a `?as=` override, or edit `inject` tables — without ever
 touching a secret value. The mitigations are that every write is
 whole-file-validated, secret values never enter the TOML (the sensitive-field
-guardrail refuses plaintext secrets and `credential set` remains the only
-value-storage path), all changes are visible in the file for review, and
+guardrail refuses common plaintext secret fields, and `credential set`, rotation
+and migration store credential values in the platform store), all changes
+are visible in the file for review, and
 `run` still refuses conflicting injection targets. Write-command diagnostics
 follow the same no-echo rule as the rest of the CLI: they name paths, never
 the user-supplied or stored values.
@@ -1196,10 +1450,15 @@ field names in nested profile data, including tables inside arrays; it does
 not inspect every string for secret-like contents. It is a guardrail against
 common plaintext credential fields, not a secret scanner. The reserved
 `inject` table is excluded because its keys are environment-variable targets.
+The closed `fields` table of a saved login describes field selectors, including
+`fields.password`. The login's `password` must be a credential reference.
 
 ## Exit statuses
 
-Commands use these statuses:
+Read JSON output on nonzero results for `project status`, `project setup`,
+`doctor`, `run --plan`, `credential check` and dialog entry when a report
+is available. Earlier argument and configuration failures can leave stdout
+empty. A launched program can itself return any of these codes.
 
 | Status | Meaning |
 | ---: | --- |
@@ -1207,9 +1466,9 @@ Commands use these statuses:
 | `1` | Usage or argument error |
 | `2` | Configuration-file error, including validation, project-file validation, corrupt project trust state, or Unix permission failure |
 | `3` | Unknown profile, entry, field path, or credential name |
-| `4` | Credential resolution/store failure or injection conflict |
+| `4` | Credential, expiration, delivery-to-stdin or injection failure |
 | `5` | Project trust-state failure: `status` found an untrusted, invalid, or unavailable project file, or `allow`/`revoke` found no project file |
-| `6` | Project requirements are unsatisfied or cannot be checked by `status` |
+| `6` | Project requirements remain unsatisfied or unchecked during status, setup or diagnostics |
 | `7` | `update` could not resolve, download, verify, or install a release, or replaced the binary but could not refresh an agent skill |
 | `8` | `credential fill` failed before anything was changed (stderr prefix `credential-fill: <reason>:`) |
 | `9` | `sudo` owned execution, protocol, or helper failure (stderr prefix `sudo-execution:`) |

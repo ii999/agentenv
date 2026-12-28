@@ -6,6 +6,10 @@ mod command;
 mod env;
 mod keychain;
 mod keychain_error;
+mod lifetime;
+pub use lifetime::{
+    check_lifetime, inspect, issue, parse_duration, parse_expiry, timestamp, LifetimeError,
+};
 pub mod resolver;
 mod secret;
 mod shallow;
@@ -15,6 +19,7 @@ mod test_store;
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("the test-support feature is restricted to debug builds");
 
+pub(crate) use keychain::copy_to_keychain;
 pub use keychain_error::{KeychainFailure, KeychainOperation, KeychainReason};
 pub use secret::{CapturedSecret, Secret, SecretDomainError};
 pub use shallow::{shallow_status, Status};
@@ -33,6 +38,8 @@ pub enum ConfidentialError {
     /// spawn failure, read failure, unsuccessful exit, a store that could
     /// not be read, or output that is empty, contains NUL, or is not UTF-8.
     Execution,
+    Missing,
+    Lifetime(LifetimeError),
     /// The provider produced a value larger than the confidential capture
     /// bound for the requested stage.
     Value,
@@ -46,8 +53,8 @@ pub enum ConfidentialError {
 /// provider behavior that `run` and `credential check` rely on. Confidential
 /// resolution serves the sudo, SSH, and fill stages: a provider gets no
 /// terminal input, its stderr is discarded, its output is captured into a
-/// fixed buffer of at most [`FILL_VALUE_LIMIT`] + 2 bytes, and failures are
-/// classified without carrying candidate bytes.
+/// fixed buffer of at most [`FILL_VALUE_LIMIT`] + 2 bytes for plain values
+/// or 64 KiB for JSON leases. Failures carry no candidate bytes.
 pub trait Provider {
     fn shallow_status(&self) -> Status;
     fn resolve(&self) -> Result<Secret, AppError>;
@@ -61,6 +68,10 @@ pub trait Provider {
 
 /// Selects the provider adapter for a validated credential definition.
 pub fn provider_for(definition: &CredentialDef) -> Box<dyn Provider> {
+    provider_with_io(definition, true)
+}
+
+fn provider_with_io(definition: &CredentialDef, interactive: bool) -> Box<dyn Provider> {
     match &definition.provider {
         ProviderDef::Env { name } => {
             Box::new(env::EnvProvider::new(definition.name.clone(), name.clone()))
@@ -73,6 +84,8 @@ pub fn provider_for(definition: &CredentialDef) -> Box<dyn Provider> {
         ProviderDef::Command { argv } => Box::new(command::CommandProvider::new(
             definition.name.clone(),
             argv.clone(),
+            definition.policy.lease,
+            interactive,
         )),
     }
 }

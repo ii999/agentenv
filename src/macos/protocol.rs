@@ -14,11 +14,14 @@ use super::native::{Diagnostic, UnlockReport};
 /// refuses a helper whose receipt records another protocol.
 pub const VERSION: u32 = 1;
 /// Revision of the helper's operations within [`VERSION`]. Revision 1 serves
-/// read, store, status, and unlock; revision 2 adds delete. An installed
+/// read, store, status, and unlock. Revision 2 adds delete and revision 3
+/// adds create-only migration. An installed
 /// helper with a lower revision keeps serving the operations it has, and the
 /// client refuses newer operations before sending them. The helper prints
 /// its revision for `--revision`; revision 1 helpers refuse that argument.
-pub const REVISION: u32 = 2;
+pub const REVISION: u32 = 3;
+/// The first revision that can store without replacing an existing item.
+pub const CREATE_REVISION: u32 = 3;
 /// The first revision that serves [`Request::Delete`].
 pub const DELETE_REVISION: u32 = 2;
 /// The `--identity` line. It stays fixed for a protocol: released updaters
@@ -35,6 +38,11 @@ pub(crate) enum Request {
         account: String,
     },
     Store {
+        service: String,
+        account: String,
+    },
+    /// Requires a helper of at least [`CREATE_REVISION`].
+    Create {
         service: String,
         account: String,
     },
@@ -57,6 +65,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Read,
     Stored,
+    Occupied,
     Inspected {
         state: Diagnostic,
     },
@@ -148,7 +157,7 @@ pub(crate) fn write_request(
     metadata: &Request,
     secret: Option<&Secret>,
 ) -> io::Result<()> {
-    if matches!(metadata, Request::Store { .. }) != secret.is_some() {
+    if matches!(metadata, Request::Store { .. } | Request::Create { .. }) != secret.is_some() {
         return Err(invalid());
     }
     let encoded = serde_json::to_vec(metadata).map_err(|_| invalid())?;
@@ -168,7 +177,7 @@ pub(crate) fn read_request(input: &mut impl Read) -> io::Result<RequestFrame> {
     let encoded = read_bytes(input, u32::MAX as usize)?;
     let metadata: Request = serde_json::from_slice(&encoded).map_err(|_| invalid())?;
     let bytes = read_bytes(input, u32::MAX as usize)?;
-    let secret = if matches!(metadata, Request::Store { .. }) {
+    let secret = if matches!(metadata, Request::Store { .. } | Request::Create { .. }) {
         Some(
             CapturedSecret::new(bytes.to_vec())
                 .into_secret()

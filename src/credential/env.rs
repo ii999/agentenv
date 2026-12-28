@@ -28,7 +28,7 @@ impl Provider for EnvProvider {
     fn resolve(&self) -> Result<Secret, AppError> {
         let environment = |name: &str| std::env::var_os(name);
         let value = env_value(&environment, &self.variable).ok_or_else(|| {
-            AppError::Credential(format!(
+            AppError::MissingCredential(format!(
                 "env credential '{}' is unset; set {} and run 'agentenv credential check {}'",
                 self.credential_name, self.variable, self.credential_name
             ))

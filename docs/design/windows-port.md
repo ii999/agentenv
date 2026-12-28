@@ -26,8 +26,15 @@ existing matching Unix remote helper. Keep `agentenv.exe` and the matching
   stdout. Explicit response-consumption acknowledgements precede pipe closure.
 * Filling: CDP keeps its existing targeting and mutation semantics. Windows
   desktop filling validates foreground PID, focus identity and a writable UIA
-  Edit control. A dedicated MTA worker queries metadata only and never receives
-  a credential. After revalidation, the operation performs a single Unicode
+  Edit control. For saved logins, a dedicated MTA worker checks the password
+  field name or automation ID and its password flag, then sets the optional
+  ordinary username through the Value pattern. The client disables
+  [automatic focus changes](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation2-put_autosetfocus)
+  for this write and verifies the focused password field again afterwards.
+  The worker never receives the password.
+  A saved executable and configured allowlist are checked against the canonical
+  path of the running process with its process handle retained. After
+  revalidation, the operation performs a single Unicode
   `SendInput` batch itself; no detached worker can type after cancellation.
   Buffers holding UTF-16 input events are zeroized on drop.
 
@@ -49,11 +56,11 @@ focus checking to event dispatch: a small OS focus race remains. Keep the
 application focused during delivery. Partial/failed input after the mutation
 gate is exit 11, never an automatic retry.
 
-UIA calls may block in another application. Only the metadata-only worker can
-outlive the operation; it has no credential and cannot input anything. Cleanup
-has its existing two-second grace; incomplete cleanup is explicitly reported.
-Capabilities distinguishes compiled desktop support from unknown per-target
-runtime availability (`available: null`).
+UI Automation calls may block in another application. A username write
+already in progress can finish during cancellation or cleanup. The worker
+never receives the password. If the worker has not stopped after two seconds,
+the CLI reports incomplete cleanup. The capabilities report distinguishes
+compiled desktop support from per-target availability (`available: null`).
 
 ## Build and validation
 
@@ -90,8 +97,9 @@ actual Unix helper and sudo policy behavior.
 
 The WinForms lab is the destination owner: it reads back only its own synthetic
 fixture text to check Unicode delivery. Production fill never reads back. Cases
-cover text/password inputs, read-only and non-input controls, wrong PID, and
-focus changes while credential lookup is pending. A headless service session
+cover text and password inputs, read-only and non-input controls, wrong PID,
+executable restrictions and saved logins. Focus changes during lookup and
+after username entry must both prevent password delivery. A headless service session
 cannot establish interactive desktop support; run this fixture on an interactive
 Windows desktop. CI failures must be reported, not converted into success.
 

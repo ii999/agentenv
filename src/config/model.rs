@@ -38,6 +38,7 @@ pub struct Profile {
     /// name and decoded while the configuration loaded; the raw tables stay
     /// in `entries`. Read through [`Config::sudo_target`].
     pub(crate) sudo_targets: BTreeMap<String, SudoTarget>,
+    pub logins: BTreeMap<String, super::login::Login>,
 }
 
 /// A credential provider and its closed-schema fields.
@@ -56,14 +57,22 @@ pub enum Provider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialUsage {
     Environment,
+    Fill,
+    Stdin,
     Sudo,
     SshPassword,
 }
 
 impl CredentialUsage {
+    pub fn authentication(self) -> bool {
+        matches!(self, Self::Sudo | Self::SshPassword)
+    }
+
     pub fn token(self) -> &'static str {
         match self {
             Self::Environment => "environment",
+            Self::Fill => "fill",
+            Self::Stdin => "stdin",
             Self::Sudo => "sudo",
             Self::SshPassword => "ssh-password",
         }
@@ -72,6 +81,8 @@ impl CredentialUsage {
     pub fn parse(token: &str) -> Option<Self> {
         match token {
             "environment" => Some(Self::Environment),
+            "fill" => Some(Self::Fill),
+            "stdin" => Some(Self::Stdin),
             "sudo" => Some(Self::Sudo),
             "ssh-password" => Some(Self::SshPassword),
             _ => None,
@@ -92,18 +103,18 @@ pub(crate) enum UsageRuleViolation {
         index: usize,
         usage: CredentialUsage,
     },
-    /// Environment use is combined with an authentication usage.
-    EnvironmentCombined,
+    /// Authentication is combined with a non-authentication usage.
+    AuthenticationCombined,
     /// Environment use needs an injection target.
     InjectAsMissing,
-    /// Authentication-only usages forbid an injection target.
+    /// Only the environment usage accepts an injection target.
     InjectAsForbidden,
     /// The env provider is used for an authentication usage.
     EnvProviderAuthentication,
 }
 
 /// Applies the usage-list rules (at least one item, no repeated usage,
-/// environment use only on its own) one listed item at a time, so a caller
+/// authentication isolated from other uses) one listed item at a time, so a caller
 /// can interleave its own per-item diagnostics in list order.
 #[derive(Debug, Default)]
 pub(crate) struct UsageListCheck {
@@ -132,17 +143,14 @@ impl UsageListCheck {
 
     /// Returns the distinct usages in list order and the whole-list rule
     /// they break, if any: [`UsageRuleViolation::Empty`] or
-    /// [`UsageRuleViolation::EnvironmentCombined`].
+    /// [`UsageRuleViolation::AuthenticationCombined`].
     pub(crate) fn finish(self) -> (Vec<CredentialUsage>, Option<UsageRuleViolation>) {
         let violation = if self.items == 0 {
             Some(UsageRuleViolation::Empty)
-        } else if self.usages.contains(&CredentialUsage::Environment)
-            && self
-                .usages
-                .iter()
-                .any(|usage| *usage != CredentialUsage::Environment)
+        } else if self.usages.iter().any(|usage| usage.authentication())
+            && self.usages.iter().any(|usage| !usage.authentication())
         {
-            Some(UsageRuleViolation::EnvironmentCombined)
+            Some(UsageRuleViolation::AuthenticationCombined)
         } else {
             None
         };
@@ -167,11 +175,11 @@ pub(crate) fn check_inject_as(
 }
 
 /// The env-provider rule: a credential read from an environment variable
-/// serves environment use only. Applies to env-provider credentials.
+/// cannot serve authentication. Applies to env-provider credentials.
 pub(crate) fn check_env_provider(usages: &[CredentialUsage]) -> Option<UsageRuleViolation> {
     usages
         .iter()
-        .any(|usage| *usage != CredentialUsage::Environment)
+        .any(|usage| usage.authentication())
         .then_some(UsageRuleViolation::EnvProviderAuthentication)
 }
 
@@ -198,13 +206,16 @@ pub struct CredentialDef {
     /// The environment variable this credential injects by default.
     pub inject_as: Option<String>,
     /// The explicitly permitted consumers. Omission in TOML is normalized to
-    /// environment-only use for backward compatibility.
+    /// environment use. This also permits fill and standard input delivery.
     pub usages: Vec<CredentialUsage>,
+    pub policy: super::CredentialPolicy,
 }
 
 impl CredentialDef {
     pub fn permits(&self, usage: CredentialUsage) -> bool {
         self.usages.contains(&usage)
+            || (matches!(usage, CredentialUsage::Fill | CredentialUsage::Stdin)
+                && self.usages.contains(&CredentialUsage::Environment))
     }
 }
 
@@ -357,6 +368,16 @@ impl Config {
         env_val: Option<&str>,
         project_pin: Option<&ProjectPin>,
     ) -> Result<&Profile, AppError> {
+        self.profile_selection(flag, env_val, project_pin)
+            .map(|(profile, _)| profile)
+    }
+
+    pub fn profile_selection(
+        &self,
+        flag: Option<&str>,
+        env_val: Option<&str>,
+        project_pin: Option<&ProjectPin>,
+    ) -> Result<(&Profile, &'static str), AppError> {
         if let Some(flag) = flag {
             if flag.is_empty() {
                 return Err(AppError::Usage(
@@ -364,16 +385,18 @@ impl Config {
                         .to_owned(),
                 ));
             }
-            return self.resolve_profile_name(flag);
+            return self.resolve_profile_name(flag).map(|p| (p, "flag"));
         }
         if let Some(env_val) = env_val.filter(|value| !value.is_empty()) {
-            return self.resolve_profile_name(env_val);
+            return self
+                .resolve_profile_name(env_val)
+                .map(|p| (p, "environment"));
         }
         if let Some(pin) = project_pin {
-            return self.resolve_pinned_profile(pin);
+            return self.resolve_pinned_profile(pin).map(|p| (p, "project"));
         }
         match &self.default_profile {
-            Some(name) => self.resolve_profile_name(name),
+            Some(name) => self.resolve_profile_name(name).map(|p| (p, "default")),
             None => Err(no_selection_error(&self.profiles)),
         }
     }
@@ -531,6 +554,7 @@ mod tests {
                     description: format!("the {name} profile"),
                     entries: Table::new(),
                     sudo_targets: BTreeMap::new(),
+                    logins: BTreeMap::new(),
                 })
                 .collect(),
             credentials: Vec::new(),

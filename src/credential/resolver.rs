@@ -36,7 +36,7 @@ impl ResolutionStage {
         match self {
             Self::Sudo => CredentialUsage::Sudo,
             Self::SshPassword => CredentialUsage::SshPassword,
-            Self::Fill => CredentialUsage::Environment,
+            Self::Fill => CredentialUsage::Fill,
         }
     }
 
@@ -61,6 +61,7 @@ pub enum ResolveError {
     /// The definition does not permit the stage's usage, or the request is
     /// outside the stage's limits.
     NotPermitted,
+    Expired,
     /// The provider failed, produced nothing, or the channel broke.
     Provider,
     /// The provider produced a value the stage cannot accept.
@@ -77,6 +78,7 @@ impl fmt::Display for ResolveError {
             return error.fmt(formatter);
         }
         formatter.write_str(match self {
+            Self::Expired => "the credential expired",
             Self::NotPermitted => "the credential does not permit this use",
             Self::Provider => "the credential provider failed",
             Self::Value => "the credential value is not supported for this use",
@@ -90,6 +92,7 @@ impl From<ResolveError> for AppError {
     fn from(error: ResolveError) -> Self {
         match error {
             ResolveError::Keychain(error) => Self::Keychain(error),
+            ResolveError::Expired => Self::Lifetime(super::LifetimeError::Expired),
             _ => failure(),
         }
     }
@@ -125,6 +128,9 @@ pub async fn resolve_detailed(
     limit: usize,
     deadline: Duration,
 ) -> Result<Secret, ResolveError> {
+    if super::check_lifetime(definition.policy.expires_at, None).is_err() {
+        return Err(ResolveError::Expired);
+    }
     if !definition.permits(stage.usage())
         || !(1..=stage.max_limit()).contains(&limit)
         || deadline.is_zero()
@@ -132,23 +138,26 @@ pub async fn resolve_detailed(
         return Err(ResolveError::NotPermitted);
     }
     #[cfg(unix)]
-    {
+    let result = {
         tokio::time::timeout(
             deadline,
             unix::resolve(executable, definition, stage, limit),
         )
         .await
         .map_err(|_| ResolveError::Timeout)?
-    }
+    };
     #[cfg(windows)]
-    {
+    let result = {
         tokio::time::timeout(
             deadline,
             windows::resolve(executable, definition, stage, limit),
         )
         .await
         .map_err(|_| ResolveError::Timeout)?
-    }
+    };
+    let secret = result?.with_cutoff(definition.policy.expires_at);
+    super::check_lifetime(secret.expires_at(), None).map_err(|_| ResolveError::Expired)?;
+    Ok(secret)
 }
 
 /// Called before public CLI parsing. Only the fixed internal invocation is
@@ -168,11 +177,12 @@ pub fn internal_entry() -> Option<i32> {
 }
 
 use crate::config::Provider;
-const MAGIC: &[u8; 5] = b"AGER\x03";
+const MAGIC: &[u8; 5] = b"AGER\x04";
 const MAX_REQUEST: usize = 65536;
 const STATUS_OK: u8 = 0;
 const STATUS_PROVIDER: u8 = 1;
 const STATUS_VALUE: u8 = 2;
+const STATUS_EXPIRED: u8 = 4;
 const STATUS_KEYCHAIN: u8 = 3;
 const DIAGNOSTIC_LIMIT: usize = 1024;
 
@@ -180,6 +190,7 @@ const DIAGNOSTIC_LIMIT: usize = 1024;
 #[serde(deny_unknown_fields)]
 struct Request {
     provider: ProviderRequest,
+    lease: bool,
     stage: ResolutionStage,
     limit: usize,
 }
@@ -206,6 +217,7 @@ fn encode_request(
     };
     let request = serde_json::to_vec(&Request {
         provider,
+        lease: definition.policy.lease,
         stage,
         limit,
     })
@@ -251,6 +263,7 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .map_err(|_| ResolveError::Provider)?
     {
         STATUS_OK => {}
+        STATUS_EXPIRED => return Err(ResolveError::Expired),
         STATUS_VALUE => return Err(ResolveError::Value),
         STATUS_KEYCHAIN => {
             let length = channel
@@ -271,6 +284,14 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         _ => return Err(ResolveError::Provider),
     }
+    let expiration = channel
+        .read_i128()
+        .await
+        .map_err(|_| ResolveError::Provider)?;
+    let expires_at = (expiration != i128::MAX)
+        .then(|| time::OffsetDateTime::from_unix_timestamp_nanos(expiration))
+        .transpose()
+        .map_err(|_| ResolveError::Provider)?;
     let size = channel
         .read_u16()
         .await
@@ -291,17 +312,26 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stage
         .validate(&secret, limit)
         .map_err(|_| ResolveError::Value)?;
-    Ok(secret)
+    Ok(secret.with_cutoff(expires_at))
+}
+
+fn expiry_bytes(secret: &Secret) -> [u8; 16] {
+    secret
+        .expires_at()
+        .map_or(i128::MAX, |date| date.unix_timestamp_nanos())
+        .to_be_bytes()
 }
 
 enum ProviderFailure {
     Provider,
+    Expired,
     Value,
     Keychain(KeychainFailure),
 }
 
 fn failure_payload(error: &ProviderFailure) -> Result<Vec<u8>, AppError> {
     match error {
+        ProviderFailure::Expired => Ok(vec![STATUS_EXPIRED]),
         ProviderFailure::Provider => Ok(vec![STATUS_PROVIDER]),
         ProviderFailure::Value => Ok(vec![STATUS_VALUE]),
         ProviderFailure::Keychain(error) => {
@@ -335,6 +365,10 @@ fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
         description: String::new(),
         provider,
         inject_as: None,
+        policy: crate::config::CredentialPolicy {
+            lease: request.lease,
+            ..Default::default()
+        },
         usages: vec![stage.usage()],
     };
     // The fill stage keeps the line-oriented value semantics environment
@@ -343,7 +377,14 @@ fn resolve_request(metadata: &[u8]) -> Result<Secret, ProviderFailure> {
     let line_oriented = stage == ResolutionStage::Fill;
     let secret = match provider_for(&definition).resolve_confidential(line_oriented) {
         Ok(secret) => secret,
-        Err(ConfidentialError::Execution) => return Err(ProviderFailure::Provider),
+        Err(ConfidentialError::Lifetime(super::LifetimeError::Expired)) => {
+            return Err(ProviderFailure::Expired)
+        }
+        Err(
+            ConfidentialError::Execution
+            | ConfidentialError::Missing
+            | ConfidentialError::Lifetime(_),
+        ) => return Err(ProviderFailure::Provider),
         Err(ConfidentialError::Value) => return Err(ProviderFailure::Value),
         Err(ConfidentialError::Keychain(error)) => return Err(ProviderFailure::Keychain(error)),
     };
@@ -456,6 +497,9 @@ mod unix {
         };
         channel.write_all(MAGIC).map_err(|_| failure())?;
         channel.write_all(&[STATUS_OK]).map_err(|_| failure())?;
+        channel
+            .write_all(&expiry_bytes(&secret))
+            .map_err(|_| failure())?;
         channel
             .write_all(&(secret.as_str().len() as u16).to_be_bytes())
             .map_err(|_| failure())?;

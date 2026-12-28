@@ -1,26 +1,91 @@
-//! Execution of the credential runtime commands (`credential check` and
-//! `credential set`), including interactive and piped input.
+//! Credential diagnostics, reference reports, and local input for storage or rotation.
 
 mod dialog;
 mod terminal;
 
 use std::io::{self, IsTerminal, Read};
 
+use agentenv::config::write::lifecycle::SavePolicy;
 use agentenv::config::{Config, CredentialDef, Provider};
 use agentenv::credential::{provider_for, CapturedSecret, Secret};
 use agentenv::error::AppError;
 
 use super::{CredentialInput, Output};
 
-pub(super) fn check(config: &Config, name: &str, json: bool) -> Result<Output, AppError> {
-    reject_json_for_credential_action(json, "check")?;
-    let credential = credential_for(config, name)?;
-    provider_for(credential).resolve()?;
-    Ok(Output {
-        stdout: format!("Credential '{name}' is available.\n"),
-        stderr: String::new(),
-        status: 0,
-    })
+pub(super) fn check(
+    config: &Config,
+    name: &str,
+    minimum: Option<time::Duration>,
+    json: bool,
+) -> Result<Output, AppError> {
+    use agentenv::credential::{inspect, issue, timestamp};
+    use serde_json::json;
+    let resolve = if json { inspect } else { issue };
+    let result = credential_for(config, name).and_then(|definition| resolve(definition, minimum));
+    match result {
+        Ok(value) => {
+            let expiry = value.expires_at().map(timestamp);
+            let stdout = if json {
+                super::json_line(
+                    json!({"version":1,"credential":name,"status":"available","expires_at":expiry}),
+                )
+            } else {
+                let mut text = format!("Credential '{name}' is available.\n");
+                if let Some(expiry) = expiry {
+                    text.push_str(&format!("Expires at {expiry}.\n"));
+                }
+                text
+            };
+            Ok(Output::success(stdout, String::new()))
+        }
+        Err(error) if json => Ok(Output {
+            stdout: super::json_line(
+                json!({"version":1,"credential":name,"status":"unavailable","reason":failure_reason(&error),"message":error.to_string()}),
+            ),
+            stderr: String::new(),
+            status: error.exit_code(),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn failure_reason(error: &AppError) -> serde_json::Value {
+    use serde_json::json;
+    match error {
+        AppError::NotFound(_) => json!("undefined"),
+        AppError::Lifetime(reason) => json!(reason),
+        AppError::MissingCredential(_) => json!("missing"),
+        AppError::Keychain(failure) => json!(failure.reason),
+        _ => json!("provider-failed"),
+    }
+}
+
+pub(super) fn refs(config: &Config, name: &str, json: bool) -> Result<Output, AppError> {
+    let definition = credential_for(config, name)?;
+    let references = config.references(definition);
+    let shared = config.sharing_store(definition);
+    let stdout = if json {
+        super::json_line(
+            serde_json::json!({"version":1,"credential":name,"provider":definition.provider.kind(),"references":references,"shared_store":shared}),
+        )
+    } else {
+        let mut text = format!("Credential: {name} ({})\n", definition.provider.kind());
+        if references.is_empty() {
+            text.push_str("No profile entries reference this credential.\n");
+        }
+        for item in references {
+            text.push_str(&format!(
+                "  {} → {}\n",
+                item.path,
+                item.target.as_deref().unwrap_or(item.usage)
+            ));
+        }
+        if !shared.is_empty() {
+            text.push_str(&format!("Shared keychain item: {}\n", shared.join(", ")));
+        }
+        text
+    };
+    Ok(Output::success(stdout, String::new()))
 }
 
 pub(super) fn set(
@@ -28,9 +93,12 @@ pub(super) fn set(
     name: &str,
     input: Option<CredentialInput>,
     json: bool,
+    policy: SavePolicy,
 ) -> Result<Output, AppError> {
-    if input != Some(CredentialInput::Dialog) {
-        reject_json_for_credential_action(json, "set")?;
+    if json && input != Some(CredentialInput::Dialog) {
+        return Err(AppError::Usage(
+            "this input mode does not support --json. Use --input dialog --json on a local desktop or omit --json".into(),
+        ));
     }
     let credential = credential_for(config, name)?;
     if !matches!(&credential.provider, Provider::Keychain { .. }) {
@@ -42,29 +110,20 @@ pub(super) fn set(
         )));
     }
     if input == Some(CredentialInput::Dialog) {
-        return Ok(dialog::edit_and_store(credential).output(name, json));
+        return Ok(dialog::edit_and_store(credential, policy).output(name, json));
     }
     if io::stdin().is_terminal() {
-        return terminal::edit_and_store(credential);
+        return terminal::edit_and_store(credential, policy);
     }
     if input == Some(CredentialInput::Terminal) {
         return Err(AppError::Usage("terminal input needs an interactive terminal; run the command at a terminal or use '--input dialog' on a local desktop".into()));
     }
-    provider_for(credential).store(read_piped_secret()?)?;
+    provider_for(credential).store(read_piped_secret(policy)?)?;
     Ok(Output {
         stdout: format!("Credential '{name}' stored.\n"),
         stderr: String::new(),
         status: 0,
     })
-}
-
-fn reject_json_for_credential_action(json: bool, action: &str) -> Result<(), AppError> {
-    if json {
-        return Err(AppError::Usage(format!(
-            "credential {action} does not support --json; run 'agentenv credential {action} <name>'"
-        )));
-    }
-    Ok(())
 }
 
 pub(super) fn credential_for<'a>(
@@ -88,19 +147,17 @@ pub(super) fn credential_for<'a>(
     })
 }
 
-fn read_piped_secret() -> Result<Secret, AppError> {
+fn read_piped_secret(policy: SavePolicy) -> Result<Secret, AppError> {
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes).map_err(|error| {
         AppError::Usage(format!(
-            "could not read credential input: {error}; pipe a value and retry 'agentenv credential set <name>'"
+            "could not read credential input: {error}. Check the input stream and retry the same command"
         ))
     })?;
-    CapturedSecret::new(bytes)
+    let candidate = CapturedSecret::new(bytes)
         .strip_one_trailing_newline()
-        .into_secret()
-        .map_err(|error| {
-        AppError::Usage(format!(
-            "credential value is invalid: {error}; provide a non-empty UTF-8 value and retry 'agentenv credential set <name>'"
-        ))
-    })
+        .into_secret();
+    policy
+        .validate(candidate)
+        .map_err(|error| AppError::Usage(format!("credential value is invalid: {error}")))
 }

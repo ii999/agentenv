@@ -185,6 +185,7 @@ fn validate_profile(
         violations,
     );
     let mut sudo_targets = BTreeMap::new();
+    let mut logins = BTreeMap::new();
     let mut sudo_targets_decoded = true;
     for (entry_name, entry_value) in profile {
         if entry_name == "description" {
@@ -217,6 +218,14 @@ fn validate_profile(
                 violations,
             )
         });
+        if entry.get("kind").and_then(Value::as_str) == Some("login") {
+            match super::login::decode(entry, &entry_path, credentials) {
+                Ok(login) => {
+                    logins.insert(entry_name.clone(), login);
+                }
+                Err(error) => violations.push(error),
+            }
+        }
         validate_inject_table(name, entry_name, entry, violations);
         validate_entry_references(&entry_path, entry, credentials, violations);
         match sudo_target {
@@ -238,6 +247,7 @@ fn validate_profile(
         description: description.to_owned(),
         entries,
         sudo_targets,
+        logins,
     })
 }
 
@@ -926,7 +936,11 @@ pub(crate) fn walk_entry_references(
         if key == "description" || key == "inject" {
             continue;
         }
-        walk_value_references(key, value, visit);
+        walk_value_references(
+            &crate::path::render_segments(std::iter::once(key.as_str())),
+            value,
+            visit,
+        );
     }
 }
 
@@ -947,7 +961,8 @@ fn walk_value_references(
             if key == "description" {
                 continue;
             }
-            walk_value_references(&format!("{path}.{key}"), inner, visit);
+            let segment = crate::path::render_segments(std::iter::once(key.as_str()));
+            walk_value_references(&format!("{path}.{segment}"), inner, visit);
         }
     }
 }
@@ -970,7 +985,7 @@ fn validate_sensitive_names(root: &Table, violations: &mut Vec<Violation>) {
     // SPEC-020 / SPEC-002 rule 8: a traversal deliberately broader than the
     // reference scan - it covers every table field at any depth under every
     // profile, including tables nested inside arrays, and excludes only the
-    // reserved entry-level inject table.
+    // reserved injection mappings and validated login field selectors.
     let Some(profiles) = root.get("profiles").and_then(Value::as_table) else {
         return;
     };
@@ -1013,7 +1028,11 @@ fn walk_sensitive_table(
     violations: &mut Vec<Violation>,
 ) {
     for (key, value) in table {
-        if matches!(level, TableLevel::Entry) && key == "inject" && value.as_table().is_some() {
+        if matches!(level, TableLevel::Entry)
+            && value.is_table()
+            && (key == "inject"
+                || (key == "fields" && table.get("kind").and_then(Value::as_str) == Some("login")))
+        {
             continue;
         }
         let field_path = format!("{path}.{key}");
@@ -1120,7 +1139,15 @@ impl ProviderKind {
     /// The closed field set of a definition with this provider.
     fn allowed_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Env => &["description", "inject_as", "usages", "provider", "name"],
+            Self::Env => &[
+                "description",
+                "inject_as",
+                "usages",
+                "provider",
+                "name",
+                "fill",
+                "expires_at",
+            ],
             Self::Keychain => &[
                 "description",
                 "inject_as",
@@ -1128,8 +1155,19 @@ impl ProviderKind {
                 "provider",
                 "service",
                 "account",
+                "fill",
+                "expires_at",
             ],
-            Self::Command => &["description", "inject_as", "usages", "provider", "argv"],
+            Self::Command => &[
+                "description",
+                "inject_as",
+                "usages",
+                "provider",
+                "argv",
+                "output",
+                "fill",
+                "expires_at",
+            ],
         }
     }
 }
@@ -1258,7 +1296,9 @@ fn validate_credential(
             }
         }
     }
+    let policy = super::CredentialPolicy::decode(definition, usage_list, &path, violations);
     Some(CredentialDef {
+        policy,
         name: name.to_owned(),
         description: description?.to_owned(),
         provider: provider?,
@@ -1377,7 +1417,7 @@ fn validate_credential_usages(
             violation(
                 violations,
                 format!("{path}.usages[{index}]"),
-                "usage must be one of: environment, sudo, ssh-password".to_owned(),
+                "usage must be environment, fill, stdin, sudo or ssh-password".to_owned(),
             );
             list.skip();
             continue;
@@ -1387,7 +1427,7 @@ fn validate_credential_usages(
                 violation(
                     violations,
                     format!("{path}.usages[{index}]"),
-                    "unknown credential usage; expected environment, sudo, or ssh-password"
+                    "unknown credential usage; expected environment, fill, stdin, sudo, or ssh-password"
                         .to_owned(),
                 );
                 list.skip();
@@ -1417,9 +1457,9 @@ fn usage_rule_violation(path: &str, name: &str, rule: UsageRuleViolation) -> Vio
             format!("{path}.usages[{index}]"),
             format!("duplicate credential usage '{}'", usage.token()),
         ),
-        UsageRuleViolation::EnvironmentCombined => (
+        UsageRuleViolation::AuthenticationCombined => (
             format!("{path}.usages"),
-            "environment usage cannot be combined with sudo or ssh-password".to_owned(),
+            "environment, stdin and fill usages cannot be combined with sudo or ssh-password".to_owned(),
         ),
         UsageRuleViolation::InjectAsMissing => (
             format!("{path}.inject_as"),
@@ -1429,7 +1469,7 @@ fn usage_rule_violation(path: &str, name: &str, rule: UsageRuleViolation) -> Vio
         ),
         UsageRuleViolation::InjectAsForbidden => (
             format!("{path}.inject_as"),
-            "inject_as is forbidden for authentication credentials".to_owned(),
+            "inject_as is forbidden for credentials without environment usage".to_owned(),
         ),
         UsageRuleViolation::EnvProviderAuthentication => (
             format!("{path}.provider"),

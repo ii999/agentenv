@@ -29,9 +29,15 @@ pub enum AppError {
     Credential(String),
 
     #[error("credential error: {0}")]
+    MissingCredential(String),
+
+    #[error("credential error: {0}")]
+    Lifetime(crate::credential::LifetimeError),
+
+    #[error("credential error: {0}")]
     Keychain(crate::credential::KeychainFailure),
 
-    #[error("injection conflict: {0}")]
+    #[error("injection error: {0}")]
     Injection(String),
 
     #[error("project trust error: {0}")]
@@ -62,7 +68,7 @@ impl AppError {
             Self::Usage(_) => 1,
             Self::Config(_) => 2,
             Self::NotFound(_) => 3,
-            Self::Credential(_) => 4,
+            Self::Credential(_) | Self::MissingCredential(_) | Self::Lifetime(_) => 4,
             Self::Keychain(_) => 4,
             Self::Injection(_) => 4,
             Self::ProjectTrust(_) => 5,

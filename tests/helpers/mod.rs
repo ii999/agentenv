@@ -271,6 +271,7 @@ pub fn command_credential(
         name: "lab".into(),
         description: "Synthetic command credential fixture".into(),
         inject_as: None,
+        policy: Default::default(),
         usages,
         provider: agentenv::config::Provider::Command {
             argv: vec!["/bin/sh".into(), "-c".into(), script.into()],

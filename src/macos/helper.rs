@@ -104,6 +104,16 @@ fn operate(request: RequestFrame) -> Result<ReplyFrame, KeychainFailure> {
             native::store(&mut keychain, &service, &account, &value)?;
             Reply::Stored
         }
+        Request::Create { service, account } => {
+            let value = request.secret.ok_or_else(|| {
+                KeychainFailure::new(KeychainReason::InvalidValue, KeychainOperation::Store)
+            })?;
+            if native::create(&mut keychain, &service, &account, &value)? {
+                Reply::Stored
+            } else {
+                Reply::Occupied
+            }
+        }
         Request::Status => Reply::Inspected {
             state: native::inspect(&keychain)?,
         },

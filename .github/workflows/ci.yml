@@ -48,6 +48,24 @@ jobs:
       - name: Run tests
         id: native_tests
         run: cargo test --features test-support --no-fail-fast
+      - uses: actions/setup-node@v5
+        if: runner.os == 'macOS'
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        if: runner.os == 'macOS'
+        with:
+          version: 10
+      - name: Exercise shared browser sessions
+        if: runner.os == 'macOS'
+        working-directory: adapters/browser
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm exec playwright-core install chromium firefox webkit
+          for browser in chromium firefox webkit; do
+            AGENTENV_LAB_BROWSER="$browser" pnpm test
+          done
       - name: Native macOS login-Keychain update continuity
         if: runner.os == 'macOS'
         run: >-

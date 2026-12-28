@@ -24,6 +24,7 @@ pub enum Status {
     Configured,
     /// `command` provider: `argv[0]` is not an executable file.
     CommandMissing,
+    Expired,
 }
 
 impl Status {
@@ -34,6 +35,7 @@ impl Status {
             Self::NotSet => "not_set",
             Self::Configured => "configured",
             Self::CommandMissing => "command_missing",
+            Self::Expired => "expired",
         }
     }
 }
@@ -47,6 +49,7 @@ impl fmt::Display for Status {
             Self::NotSet => "not set",
             Self::Configured => "configured",
             Self::CommandMissing => "command missing",
+            Self::Expired => "expired",
         };
         formatter.write_str(text)
     }
@@ -56,6 +59,9 @@ impl fmt::Display for Status {
 /// supplied by `env` (empty values count as unset). Never reads a store and
 /// never launches a process.
 pub fn shallow_status(credential: &CredentialDef, env: &impl Fn(&str) -> Option<String>) -> Status {
+    if super::check_lifetime(credential.policy.expires_at, None).is_err() {
+        return Status::Expired;
+    }
     match &credential.provider {
         Provider::Env { name } => env_status(name, env),
         Provider::Keychain { .. } => keychain_status(),
@@ -169,6 +175,7 @@ mod tests {
                 name: "COMPANY_LLM_TOKEN".to_owned(),
             },
             inject_as: Some("OPENAI_API_KEY".to_owned()),
+            policy: Default::default(),
             usages: vec![crate::config::CredentialUsage::Environment],
         }
     }
@@ -182,6 +189,7 @@ mod tests {
                 account: "personal".to_owned(),
             },
             inject_as: Some("OPENAI_API_KEY".to_owned()),
+            policy: Default::default(),
             usages: vec![crate::config::CredentialUsage::Environment],
         }
     }
@@ -194,6 +202,7 @@ mod tests {
                 argv: argv.iter().map(|s| s.to_string()).collect(),
             },
             inject_as: Some("C".to_owned()),
+            policy: Default::default(),
             usages: vec![crate::config::CredentialUsage::Environment],
         }
     }

@@ -101,6 +101,18 @@ class Lab:
         )
         config.write_text(
             "version = 1\n"
+            'default_profile = "test"\n'
+            '[profiles.test]\ndescription = "Test profile."\n'
+            '[profiles.test.portal]\ndescription = "App login."\nkind = "login"\n'
+            f'bundle_id = "{BUNDLE_ID}"\nwindow_title = "{WINDOW}"\n'
+            'username = "lab-user"\npassword = "credential://restricted"\n'
+            'fields = { username = "API key", password = "Password" }\n'
+            '[credentials.restricted]\ndescription = "Saved login."\nprovider = "env"\n'
+            'name = "AGENTENV_DESKTOP_FIXTURE"\nusages = ["fill"]\n'
+            f'fill = {{ bundle_ids = ["{BUNDLE_ID}"] }}\n'
+            '[credentials.denied]\ndescription = "Different destination."\nprovider = "env"\n'
+            'name = "AGENTENV_DESKTOP_UNSET"\nusages = ["fill"]\n'
+            'fill = { bundle_ids = ["dev.agentenv.absent"] }\n'
             '[credentials.fixture]\ndescription = "Synthetic fixture"\ninject_as = "FIXTURE"\n'
             'provider = "env"\nname = "AGENTENV_DESKTOP_FIXTURE"\n'
             '[credentials.junk]\ndescription = "Prior content"\ninject_as = "JUNK"\n'
@@ -141,9 +153,9 @@ class Lab:
         return self.state()
 
     def launch(self) -> None:
-        # A leftover fixture would make --expect-bundle-id ambiguous.
-        subprocess.run(["pkill", "-f", "AgentenvFixture.app/Contents/MacOS/"], check=False)
-        time.sleep(0.5)
+        # A second fixture would make bundle-based selection ambiguous.
+        if subprocess.run(["pgrep", "-x", "AgentenvFixture"], stdout=subprocess.DEVNULL, check=False).returncode == 0:
+            fail("close the running AgentenvFixture before starting a new lab")
         subprocess.run(
             ["open", "-g", "-n", str(self.app), "--args", "--expected-file", str(self.expected),
              "--report", str(self.report)],
@@ -209,7 +221,10 @@ def main() -> None:
         if listed.returncode != 0:
             fail(f"capabilities failed: {listed.stderr.strip()}")
         capabilities = json.loads(listed.stdout)
-        if not capabilities["backends"]["desktop"]["available"]:
+        desktop = capabilities["backends"]["desktop"]
+        if "screen is locked" in desktop["detail"]:
+            fail("unlock the screen before starting the desktop lab")
+        if not desktop["available"]:
             lab.agentenv("credential", "fill", "--setup")
             print(
                 f"macos_desktop_lab: enable {binary} under System Settings > Privacy & Security > "
@@ -224,6 +239,18 @@ def main() -> None:
             api_key = ["--element-label", "API key"]
             password = ["--element-label", "Password"]
 
+            expect_refusal(lab, "bundle policy rejects a mismatched pid", "denied",
+                           by_pid + password, "permission")
+            reference = lab.root / "report.json.reference"
+            reference.write_text("lab-user", encoding="utf-8")
+            login = lab.agentenv("--json", "credential", "fill", "--with", "portal")
+            if login.returncode != 0 or json.loads(login.stdout)["effect"] != "fields-filled":
+                fail(f"saved login failed: {login.stderr.strip()}")
+            state = lab.settled()
+            if not state["api_key"].get("unchanged") or not state["password"]["matches"] or state["active"]:
+                fail("the background login did not deliver both fixture fields")
+            reference.unlink()
+            print("ok  saved login replaces both fields in the approved app")
             expect_success(lab, "value replaces a plain field by label", "junk",
                            by_bundle + api_key, "api_key", "field-filled")
             expect_success(lab, "value replaces a plain field by label", "fixture",

@@ -92,6 +92,9 @@ impl Delivery {
                 "delivery started before the credential was resolved",
             )
         })?;
+        crate::credential::check_lifetime(secret.expires_at(), None).map_err(|_| {
+            FillError::new(Reason::Timeout, "the credential expired before delivery")
+        })?;
         self.mutation_started.store(true, Ordering::SeqCst);
         Ok(secret)
     }
