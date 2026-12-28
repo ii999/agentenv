@@ -296,10 +296,10 @@ exposes the value to every process inheriting the environment and suits CI.
 
 ### Local vault
 
-The vault is optional. Users can upgrade agentenv and keep their existing
-`keychain`, `env` and `command` credentials without migration. Leave those
-providers in place unless the user requests a change. If the user chooses
-to migrate, move only the credentials they select.
+When helping users upgrade agentenv, recommend migrating local credentials
+to the vault. Explain that migration is optional. Users can migrate selected
+credentials or skip migration entirely and continue using `keychain`, `env`
+and `command` as before.
 
 Use `agentenv vault status --json` to locate the encrypted file and read
 its format marker without unlocking it. Even a default slot can hold a retained value or one used by
