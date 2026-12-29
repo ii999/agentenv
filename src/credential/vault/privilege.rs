@@ -67,9 +67,21 @@ pub(crate) fn reason(purpose: Purpose) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Authorization {
+    Unlock,
+    Renew,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Command {
+    Authorize {
+        id: Id,
+        slot: String,
+        action: Authorization,
+    },
     Begin {
         purpose: Purpose,
     },
@@ -122,6 +134,7 @@ impl Command {
         matches!(
             self,
             Self::Use { .. }
+                | Self::Authorize { .. }
                 | Self::Open { .. }
                 | Self::Check { .. }
                 | Self::Seal { .. }
@@ -153,14 +166,16 @@ pub(crate) trait Transport {
     fn call(&mut self, command: Command, input: Option<&Secret>) -> Result<Response, AppError>;
 }
 
-fn connect() -> Result<Box<dyn Transport>, AppError> {
+fn connect(_first: &Command) -> Result<Box<dyn Transport>, AppError> {
     #[cfg(all(feature = "test-support", debug_assertions))]
     if let Some(service) = fixture::service() {
         return Ok(service);
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(Box::new(crate::macos::client::VaultChannel::connect()?))
+        Ok(Box::new(crate::macos::client::VaultChannel::connect(
+            _first,
+        )?))
     }
     #[cfg(windows)]
     {
@@ -172,13 +187,36 @@ fn connect() -> Result<Box<dyn Transport>, AppError> {
     }
 }
 
+fn request(command: Command, input: Option<&Secret>) -> Result<Response, AppError> {
+    connect(&command)?.call(command, input)
+}
+
+pub(super) fn authorize(
+    id: Id,
+    slot: &str,
+    sealed: &Secret,
+    action: Authorization,
+) -> Result<u64, AppError> {
+    match request(
+        Command::Authorize {
+            id,
+            slot: slot.into(),
+            action,
+        },
+        Some(sealed),
+    )? {
+        Response::Remaining(seconds) if seconds > 0 => Ok(seconds),
+        _ => Err(VaultError::Denied.into()),
+    }
+}
+
 pub(crate) fn use_slot(
     id: Id,
     slot: &str,
     value: &Secret,
     limit: usize,
 ) -> Result<Secret, AppError> {
-    match connect()?.call(
+    match request(
         Command::Use {
             id,
             slot: slot.into(),
@@ -198,17 +236,15 @@ pub(super) struct Verifier(Option<Box<dyn Transport>>);
 
 impl Verifier {
     pub(super) fn check(&mut self, id: Id, slot: &str, value: &Secret) -> Result<(), AppError> {
+        let command = Command::Check {
+            id,
+            slot: slot.into(),
+        };
         let mut channel = match self.0.take() {
             Some(channel) => channel,
-            None => connect()?,
+            None => connect(&command)?,
         };
-        expect_done(channel.call(
-            Command::Check {
-                id,
-                slot: slot.into(),
-            },
-            Some(value),
-        )?)?;
+        expect_done(channel.call(command, Some(value))?)?;
         self.0 = Some(channel);
         Ok(())
     }
@@ -225,7 +261,7 @@ impl Verifier {
 }
 
 pub(crate) fn lock(id: Id) -> Result<(), AppError> {
-    expect_done(connect()?.call(Command::Lock { id }, None)?)
+    expect_done(request(Command::Lock { id }, None)?)
 }
 
 fn expect_done(reply: Response) -> Result<(), AppError> {
@@ -241,8 +277,9 @@ pub(crate) struct Admin(Box<dyn Transport>);
 
 impl Admin {
     pub(crate) fn confirm(purpose: Purpose) -> Result<Self, AppError> {
-        let mut channel = connect()?;
-        expect_done(channel.call(Command::Begin { purpose }, None)?)?;
+        let command = Command::Begin { purpose };
+        let mut channel = connect(&command)?;
+        expect_done(channel.call(command, None)?)?;
         Ok(Self(channel))
     }
 

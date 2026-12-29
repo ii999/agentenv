@@ -138,6 +138,12 @@ Privileged access, identity-gated backup and export, key rotation, legacy
 upgrade, restore and key retirement require revision 4. An ordinary lookup
 continues to use the generic read request.
 
+Revision 5 adds a single-request `authorize` operation for `vault unlock`
+and `vault renew`. Its payload is one sealed slot. Its successful reply
+contains only remaining seconds. A diagnostic or administrative session
+cannot switch to this operation. Revision 4 helpers continue to support
+first-use authorization, verified status and revocation.
+
 Vault diagnostics can verify several slots from the same generation on one
 channel, returning only success, a classified failure or remaining seconds.
 An authentication request can return one validated password after Touch ID

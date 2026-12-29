@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Prepare privileged access with `agentenv vault unlock` and restart an
+  active 24-hour grant with fresh confirmation using `agentenv vault renew`.
+  Both commands require helper revision 5 on macOS. Verified status shows
+  the estimated expiry, and the agent skill asks for access before long
+  tasks and plans renewals around local availability.
+
 ## [0.10.0] - 2026-12-28
 
 ### Added

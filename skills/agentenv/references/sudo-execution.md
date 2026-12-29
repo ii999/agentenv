@@ -12,6 +12,13 @@ and execute the command when the credential is available.
 
 ## Run, inspect, and check
 
+At task start, inspect the selected target and both authentication stages.
+For a vault-backed password, follow
+[Prepare privileged access](../SKILL.md#prepare-privileged-access) before
+lengthy work. Check the local expiry and request renewal while the user
+is available if a later step will outlast the grant. A successful unlock
+does not test the password, SSH connection or sudo policy.
+
 ```text
 agentenv sudo --with local_admin -- /usr/bin/id -u
 agentenv --profile work sudo --with prod_admin -- /usr/bin/systemctl restart nginx
@@ -43,8 +50,8 @@ agentenv credential update prod_account --usage sudo --usage ssh-password
 
 When the user chooses `vault`, keep the authentication-only usages and use
 `--provider vault` without `--service` or `--account`. All such slots use the
-privileged domain. The first use requires Touch ID on macOS or Windows
-verification on an interactive desktop. Windows sign-in can verify the
+privileged domain. Without an active grant, first use requires Touch ID on
+macOS or Windows verification on an interactive desktop. Windows sign-in can verify the
 same account when Hello is unavailable. The user completes the system
 prompt directly. Tell the user that confirmation covers
 all privileged slots for 24 hours, including lock and sleep. A diagnostic

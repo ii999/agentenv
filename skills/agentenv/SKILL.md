@@ -7,7 +7,8 @@ description: >-
   contexts, or CI settings; when a command requires an API key or other
   secret; when the user asks to save configuration, register a credential,
   or manage the encrypted local vault;
-  when a configured local or SSH sudo target must run a privileged command;
+  at task start when local or SSH sudo access is likely, including later
+  deployment or maintenance steps that may need vault unlock or renewal;
   when a login form or API-key field in a browser or a native macOS
   application you are automating (including through computer use) needs a
   stored credential; or when project instructions mention agentenv.
@@ -30,6 +31,10 @@ reading the config file directly.
 
 ## Hard rules
 
+- At task start, identify likely privileged steps before long builds,
+  downloads or waits. For local or SSH sudo, read
+  [Privileged execution](references/sudo-execution.md) immediately and
+  [prepare vault access](#prepare-privileged-access) while the user is present.
 - Never print, log, persist, or summarize a resolved credential value. Do
   not launch `agentenv run` with a target chosen to reveal its own
   environment — `env`, `printenv`, `set`, `sh -c 'echo $VAR'`, or writing
@@ -316,17 +321,58 @@ stop dependent operations and
 report the specific recovery requirement. Never recreate a missing key or
 replace a vault to clear an access error.
 
-A vault slot used for sudo or SSH password login belongs to the privileged
-domain. Its first use requires Touch ID on macOS or an identity check
-on the signed-in Windows desktop. Tell the user what the prompt authorizes.
-One grant covers the entire privileged domain for a fixed 24 hours.
-Screen lock and sleep preserve the grant and time asleep counts. Use
-`vault status --verify --json` to inspect remaining seconds and
-`vault lock` to revoke it. For `grant-invalid`, clear only the damaged grant
+#### Prepare privileged access
+
+Inspect the selected target with `agentenv show ENTRY --json` and match
+both sudo and SSH password references against `agentenv credential list --json`.
+Only prepare a grant for expected use of a vault-backed `sudo` or
+`ssh-password` credential. Skip this for ordinary vault entries, other
+providers, and tasks limited to planning or diagnostics.
+
+1. Run `agentenv vault status --verify --json`. Check the required slots,
+   `missing` and `domain_mismatches` before proceeding. On macOS explicit
+   unlock and renewal need helper revision 5 or later. Check
+   `agentenv keychain status --json` and obtain permission before replacing
+   a helper. Never run a privileged command just to trigger a prompt.
+2. If `authorization_remaining_seconds` is zero, tell the user which step
+   needs access and ask them to complete Touch ID or Windows verification
+   now. Explain that this covers **all privileged slots for 24 hours**,
+   including screen lock and sleep. Immediately run
+   `agentenv vault unlock --json` and wait for exit 0 and `status: "unlocked"`
+   before starting lengthy preparation. Reusing a grant keeps its deadline.
+   Unlocking does not authorize any additional task or command.
+3. Compare the last expected privileged step, including delays, with
+   `authorization_expires_at` and the remaining seconds. If the grant falls
+   short and the user is present, request renewal now when it adds useful
+   coverage. For multi-day work, avoid renewing a grant you just started.
+   Plan a recheck during ongoing work, normally two hours before expiry.
+   Use the user's local time and known availability.
+   By default, move a reminder outside 09:00–20:00 to the preceding evening
+   by 19:00. For a 03:00 expiry, ask by 19:00 the day before. Convert the
+   timestamp if the host uses another zone. Recheck at phase changes and
+   before long waits. Bound each wait by the next check. If you cannot
+   wake during a wait, ask before it starts when renewal would help.
+4. Re-read verified status before prompting. If privileged work still
+   extends past expiry, give the local deadline and reason, ask the user
+   to confirm in the system window, and run `agentenv vault renew --json`.
+   Require exit 0 and `status: "renewed"`. Plan from the new deadline,
+   24 hours from confirmation. If already locked, use the unlock flow.
+   Skip reminders once remaining privileged work fits. Avoid waking an
+   absent user overnight or prompting repeatedly. No background service
+   renews access.
+
+On cancellation, denial, timeout or missing output, report the issue and
+continue independent work. Do not retry automatically or assume renewal.
+A cancelled renewal leaves the original deadline in place. Pause dependent
+work when access is unavailable. Never collect a password or automate the
+identity window. Use `vault lock` to revoke access on request.
+For `grant-invalid`, clear only the damaged grant
 with `vault lock` and retry the authorized operation with fresh confirmation.
 Never substitute another provider or change
 usages after cancellation or an identity error. A domain mismatch requires
 review of the intended slot and usage.
+
+#### Vault maintenance
 
 On Windows, run `agentenv vault preflight --json` before migration. It
 checks desktop access, local storage and the proposed verifier. Use

@@ -74,6 +74,15 @@ interaction all prevent delivery. The helper validates the selected slot
 before saving the grant. The clock starts at successful authentication.
 Independent resolvers serialize the first request with the vault lock.
 
+`vault unlock` and `vault renew` take the same exclusive lock. The helper
+validates a sealed privileged slot from the active generation and checks
+the grant. Unlock reuses a live grant. Renewal requires a live grant at
+the start of the request. Starting or renewing a grant requires the same
+fresh identity check as first use. The helper writes the replacement only
+after confirmation and returns the remaining seconds without delivering
+a password. The CLI projects that duration onto local wall time for
+scheduling. Neither the projection nor the time zone affects enforcement.
+
 One grant covers every privileged slot in the generation and expires
 after exactly 86,400 seconds. The record binds the effective user, boot
 session UUID and original continuous timestamp. The generation and purpose
