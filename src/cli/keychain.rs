@@ -84,6 +84,8 @@ pub(super) fn execute(args: KeychainArgs, json: bool) -> Result<Output, AppError
                             ", upgrade the helper for migration"
                         } else if report.revision < macos::VAULT_REVISION {
                             ", upgrade the helper for privileged vault operations"
+                        } else if report.revision < macos::VAULT_UNLOCK_REVISION {
+                            ", upgrade the helper for vault unlock and renew"
                         } else {
                             ""
                         },

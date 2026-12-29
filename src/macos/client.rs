@@ -293,15 +293,18 @@ pub(crate) struct VaultChannel {
 }
 
 impl VaultChannel {
-    pub(crate) fn connect() -> Result<Self, AppError> {
-        let installed = require_revision(protocol::VAULT_REVISION, KeychainOperation::Connect)
-            .map_err(|error| {
-                if error.reason == KeychainReason::HelperOutdated {
-                    AppError::Vault(VaultError::HelperOutdated)
-                } else {
-                    AppError::Keychain(error)
-                }
-            })?;
+    pub(crate) fn connect(first: &privilege::Command) -> Result<Self, AppError> {
+        let minimum = match first {
+            privilege::Command::Authorize { .. } => protocol::VAULT_UNLOCK_REVISION,
+            _ => protocol::VAULT_REVISION,
+        };
+        let installed = require_revision(minimum, KeychainOperation::Connect).map_err(|error| {
+            if error.reason == KeychainReason::HelperOutdated {
+                AppError::Vault(VaultError::HelperOutdated)
+            } else {
+                AppError::Keychain(error)
+            }
+        })?;
         let (child, stream) =
             launch(&installed, KeychainOperation::Connect).map_err(AppError::Keychain)?;
         Ok(Self {

@@ -27,7 +27,7 @@ serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", features = ["formatting", "parsing"] }
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
 url = "2"
 zeroize = "1"
 # Vault records and portable, passphrase-protected backups.

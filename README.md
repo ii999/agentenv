@@ -223,7 +223,8 @@ shows. Revision 1 helpers, installed by agentenv 0.7.0 and earlier, read and
 store credentials. Revision 2 adds deletion for
 `credential remove --delete-stored`. Revision 3 adds create-only storage for
 `credential migrate` and vault key enrollment. Revision 4 adds the privileged
-vault, identity confirmation and key rotation. Existing helpers keep their
+vault, identity confirmation and key rotation. Revision 5 adds explicit
+vault unlock and renewal. Existing helpers keep their
 supported operations after an update. If you need a newer operation,
 upgrade the helper explicitly with
 `agentenv keychain setup --replace-helper`. macOS may request authorization
@@ -1197,7 +1198,8 @@ rules. Installing or updating agentenv leaves the vault and bindings in place.
 
 #### Authorize privileged use
 
-On macOS, the first request for a privileged password requires Touch ID.
+On macOS, starting or renewing a privileged grant requires Touch ID.
+If you have no active grant, the first password request prompts you.
 The approval covers **all privileged slots in this vault for 24 hours**.
 Subsequent uses, including from other processes, keep the original deadline.
 Locking the screen and sleeping leave the approval in force. Sleep counts
@@ -1205,14 +1207,34 @@ toward the 24 hours. A separately locked Keychain can still ask for its
 own unlock. Cancellation, missing enrollment and biometric lockout prevent
 delivery. The sudo prompt has no account-password fallback.
 
+Before leaving a long task unattended, check the deadline and prepare
+access while you can answer the system prompt. On macOS, explicit unlock
+and renewal require [credential helper](#macos-keychain-access) revision 5 or later.
+
 ```bash
-agentenv vault status --verify
-agentenv vault lock
+agentenv vault status --verify --json
+agentenv vault unlock --json
 ```
+
+`vault unlock` starts a grant if needed. It returns `unlocked` even when
+it reuses a grant. If the last expected sudo or SSH password request falls
+after the deadline, run `agentenv vault renew --json` while the grant is
+active. Renewal requires fresh confirmation and returns `renewed` with a
+new 24-hour window starting at confirmation. Cancellation preserves the
+old deadline. If access has expired, use `vault unlock` again. Both commands
+require a privileged slot. Neither runs sudo or tests a remote login.
+
+Both commands and verified status report `authorization_remaining_seconds`
+and `authorization_expires_at`, an estimated local timestamp with a UTC
+offset. A locked vault reports zero and `null`. The elapsed clock enforces
+the deadline even if the wall clock changes. The bundled agent skill asks
+for confirmation before lengthy work and plans renewal during local waking
+hours when later steps still need access. This requires an active agent.
+There is no automatic renewal.
 
 The verified report shows ordinary and privileged counts, binding problems
 and the remaining authorization time. Verification and `credential check`
-can check a protected entry without starting a grant. `vault lock` waits for
+can check a protected entry without starting a grant. `agentenv vault lock` waits for
 in-flight operations, then revokes the grant. Rebooting, deleting a
 privileged slot and rotating the vault keys also end it. A password already
 delivered to a consumer cannot be recalled.

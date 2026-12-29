@@ -170,6 +170,73 @@ fn migrating_mixed_source_aliases_fails_before_any_lookup() {
 }
 
 #[tokio::test]
+async fn explicit_unlock_and_renewal_prepare_later_consumers_without_sliding() {
+    let f = Fixture::separated();
+    let at = |action: &str, seconds: u64, reply: &str, code| {
+        let args = ["vault", action, "--json"];
+        let output = f
+            .command()
+            .args(args)
+            .env("AGENTENV_TEST_VAULT_SECONDS", seconds.to_string())
+            .env("AGENTENV_TEST_VAULT_AUTH", reply)
+            .env("TZ", "Asia/Kathmandu")
+            .output()
+            .unwrap();
+        let run = Run::from_output(output, &args);
+        assert_exit(&run, code, action);
+        serde_json::from_str::<Value>(&run.stdout).unwrap()
+    };
+    let locked = f.report(VERIFY, 0);
+    assert_eq!(locked.get("authorization_expires_at"), Some(&Value::Null));
+    assert_eq!(at("unlock", 1, "cancel", 4)["reason"], "cancelled");
+    assert_eq!(f.report(VERIFY, 0)["authorization_remaining_seconds"], 0);
+    let before = time::OffsetDateTime::now_utc().unix_timestamp();
+    let unlocked = at("unlock", 1, "allow", 0);
+    let after = time::OffsetDateTime::now_utc().unix_timestamp();
+    assert_eq!(unlocked["status"], "unlocked");
+    assert_eq!(unlocked["authorization_remaining_seconds"], 86400);
+    let deadline =
+        agentenv::credential::parse_expiry(unlocked["authorization_expires_at"].as_str().unwrap())
+            .unwrap();
+    assert!((before + 86400..=after + 86400).contains(&deadline.unix_timestamp()));
+    #[cfg(target_os = "macos")]
+    assert_eq!(deadline.offset().whole_minutes(), 345);
+    assert!(f.report(VERIFY, 0)["authorization_expires_at"].is_string());
+    assert_eq!(f.prompts(), ["Sudo", "Sudo"]);
+    let granted = f.items();
+    assert_eq!(
+        at("unlock", 3601, "cancel", 0)["authorization_remaining_seconds"],
+        82800
+    );
+    f.consume("deploy", 3602, 1, "cancel").await.unwrap();
+    assert!(f.prompts().is_empty());
+    assert_eq!(at("renew", 7201, "cancel", 4)["reason"], "cancelled");
+    assert!(f.items() == granted);
+    let renewed = at("renew", 7202, "allow", 0);
+    assert_eq!(renewed["status"], "renewed");
+    assert_eq!(renewed["authorization_remaining_seconds"], 86400);
+    assert_eq!(f.prompts(), ["Sudo", "Sudo"]);
+    f.consume("admin", 93601, 1, "cancel").await.unwrap();
+    assert_eq!(at("renew", 93602, "allow", 4)["reason"], "grant-expired");
+    assert!(f.prompts().is_empty());
+    assert_eq!(at("unlock", 93603, "allow", 0)["status"], "unlocked");
+    assert_eq!(f.prompts(), ["Sudo"]);
+}
+
+#[test]
+fn explicit_unlock_requires_a_privileged_slot() {
+    let f = Fixture::new(CONFIG);
+    f.run(&["vault", "init"]);
+    // Windows confirms identity during initialization. Count only unlock prompts.
+    f.prompts();
+    assert_eq!(
+        f.report(&["vault", "unlock"], 4)["reason"],
+        "no-privileged-slots"
+    );
+    assert!(f.prompts().is_empty());
+}
+
+#[tokio::test]
 async fn one_shared_grant_expires_at_24_hours_without_sliding() {
     use agentenv::credential::resolver::ResolveError;
     let f = Fixture::separated();
@@ -241,6 +308,10 @@ async fn concurrent_access_prompts_once_and_detects_a_modified_grant() {
     );
     let failure = f.report(VERIFY, 4);
     assert_eq!(failure["reason"], "grant-invalid");
+    for action in ["unlock", "renew"] {
+        assert_eq!(f.report(&["vault", action], 4)["reason"], "grant-invalid");
+    }
+    assert!(f.prompts().is_empty());
     assert!(failure["message"].as_str().unwrap().contains("vault lock"));
     f.run(&["vault", "lock"]);
     assert_eq!(f.report(VERIFY, 0)["authorization_remaining_seconds"], 0);

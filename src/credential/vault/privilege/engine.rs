@@ -5,7 +5,7 @@ use data_encoding::HEXLOWER;
 use zeroize::Zeroizing;
 
 use super::super::format::{self, Id, Key};
-use super::{Command, Purpose, Response, Transport};
+use super::{Authorization, Command, Purpose, Response, Transport};
 use crate::config::model::is_valid_credential_name;
 use crate::credential::{vault::VaultError, CapturedSecret, Secret};
 use crate::error::AppError;
@@ -130,6 +130,43 @@ impl<P: Platform> Engine<P> {
         Ok(start.remaining(self.platform.moment()?))
     }
 
+    fn confirm(&mut self) -> Result<Moment, AppError> {
+        self.platform.authenticate(Purpose::Sudo)?;
+        self.platform.moment()
+    }
+
+    fn save_grant(&mut self, id: Id, key: &Key, start: Moment) -> Result<(), AppError> {
+        let record = format::protect(key, &id, GRANT, &start.encode())?;
+        self.platform.save(id, Item::Grant, &record)
+    }
+
+    fn authorize(
+        &mut self,
+        id: Id,
+        slot: &str,
+        sealed: &Secret,
+        action: Authorization,
+    ) -> Result<Response, AppError> {
+        let key = self.key(id, false)?;
+        format::open_slot(&key, &id, slot, sealed)?;
+        let active = self.remaining(id, &key)?;
+        match action {
+            Authorization::Unlock if active > 0 => {
+                return Ok(Response::Remaining(active.div_ceil(SECOND)))
+            }
+            Authorization::Renew if active == 0 => return Err(VaultError::GrantExpired.into()),
+            _ => {}
+        }
+        // Leave the old record in place until fresh confirmation succeeds.
+        let start = self.confirm()?;
+        self.save_grant(id, &key, start)?;
+        let remaining = self.remaining(id, &key)?;
+        if remaining == 0 {
+            return Err(VaultError::Denied.into());
+        }
+        Ok(Response::Remaining(remaining.div_ceil(SECOND)))
+    }
+
     fn release(
         &mut self,
         id: Id,
@@ -139,8 +176,7 @@ impl<P: Platform> Engine<P> {
     ) -> Result<Secret, AppError> {
         let key = self.key(id, false)?;
         let start = if self.remaining(id, &key)? == 0 {
-            self.platform.authenticate(Purpose::Sudo)?;
-            Some(self.platform.moment()?)
+            Some(self.confirm()?)
         } else {
             None
         };
@@ -150,8 +186,7 @@ impl<P: Platform> Engine<P> {
         }
         if let Some(start) = start {
             // A failed request must never create an authorization.
-            let record = format::protect(&key, &id, GRANT, &start.encode())?;
-            self.platform.save(id, Item::Grant, &record)?;
+            self.save_grant(id, &key, start)?;
         }
         // Check again after any blocking work. Reuse never moves the start.
         if self.remaining(id, &key)? == 0 {
@@ -193,7 +228,11 @@ impl Scope {
                 return Ok(())
             }
             (None, Check { id, .. } | Status { id }) => id,
-            (None, Use { id, .. } | Lock { id }) if self.generation.is_none() => id,
+            (None, Use { id, .. } | Authorize { id, .. } | Lock { id })
+                if self.generation.is_none() =>
+            {
+                id
+            }
             (Some(P::Backup), Open { id, .. }) => id,
             (Some(P::Export), Open { id, .. }) if self.generation.is_none() => id,
             (Some(P::Cleanup | P::Migrate), Compare { id, .. }) => id,
@@ -230,6 +269,9 @@ impl<P: Platform> Transport for Engine<P> {
             Command::Begin { purpose } => {
                 self.platform.authenticate(purpose)?;
                 self.scope.purpose = Some(purpose);
+            }
+            Command::Authorize { id, slot, action } => {
+                return self.authorize(id, &slot, payload(&slot)?, action);
             }
             Command::Use { id, slot, limit } => {
                 let value = self.release(id, &slot, payload(&slot)?, limit)?;
@@ -293,7 +335,7 @@ impl<P: Platform> Transport for Engine<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Purpose, Scope};
+    use super::{Authorization, Command, Purpose, Scope};
 
     #[test]
     fn helper_sessions_cannot_change_purpose_or_generation() {
@@ -311,7 +353,13 @@ mod tests {
             limit: 255,
         };
         let mut diagnostic = Scope::default();
+        let unlock = Command::Authorize {
+            id: [1; 16],
+            slot: "admin".into(),
+            action: Authorization::Unlock,
+        };
         diagnostic.authorize(&check).unwrap();
+        assert!(diagnostic.authorize(&unlock).is_err());
         assert!(diagnostic.authorize(&deliver).is_err());
         assert!(diagnostic.authorize(&open([1; 16])).is_err());
         assert!(diagnostic
@@ -334,6 +382,7 @@ mod tests {
             Purpose::Upgrade,
         ] {
             let mut scope = confirmed(purpose);
+            assert!(scope.authorize(&unlock).is_err());
             assert!(scope.authorize(&open([1; 16])).is_err());
             assert!(scope.authorize(&deliver).is_err());
         }

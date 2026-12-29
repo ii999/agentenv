@@ -395,7 +395,7 @@ fn credential_remove_deletes_the_native_item_through_the_helper() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(
         status["helper"]["details"]["revision"],
-        agentenv::macos::VAULT_REVISION
+        agentenv::macos::VAULT_UNLOCK_REVISION
     );
 
     success(&fixture.store("native-remove-value", false));
@@ -713,7 +713,12 @@ fn verify_privileged_helper(interactive: bool) {
     success(&fixture.run(&["vault", "lock"]));
     assert_eq!(status(), 0);
     assert!(resolve(false).is_err());
-    resolve(true).unwrap();
+    verified(&["vault", "unlock"]);
+    success(&fixture.run(&["vault", "unlock"]));
+    assert_eq!(fixture.run(&["vault", "renew"]).status.code(), Some(4));
+    resolve(false).unwrap();
+    verified(&["vault", "renew"]);
+    resolve(false).unwrap();
     let rotated = verified(&["vault", "rotate-key", "--json"]);
     let change: serde_json::Value = serde_json::from_slice(&rotated.stdout).unwrap();
     assert_eq!(status(), 0);

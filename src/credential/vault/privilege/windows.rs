@@ -1,5 +1,5 @@
-//! Desktop verification is independent of the console. Only successful
-//! password delivery can start a reusable grant for the current logon.
+//! Desktop verification is independent of the console. First use and
+//! explicit unlock or renewal share the same logon-bound grant.
 mod account;
 mod desktop;
 mod store;

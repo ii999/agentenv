@@ -51,7 +51,9 @@ record.
   domain requires Touch ID on macOS and [Windows verification](windows-port.md#windows-vault-verification)
   on Windows. A single
   grant covers sudo and SSH password slots for 24 hours, including screen
-  lock and sleep. Use `agentenv vault lock` to revoke it. Checking a slot
+  lock and sleep. Use `agentenv vault unlock` before unattended work,
+  `agentenv vault renew` to confirm a fresh 24-hour window while access is
+  active, and `agentenv vault lock` to revoke it. Checking a slot
   cannot start a grant. Direct keychain and command providers keep their
   existing authentication behavior.
   `src/cli/credential.rs` provides hidden local input through `credential set`

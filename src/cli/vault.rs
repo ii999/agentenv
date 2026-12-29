@@ -8,6 +8,7 @@ use agentenv::credential::vault;
 use agentenv::error::AppError;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use time::{OffsetDateTime, UtcOffset};
 use zeroize::Zeroizing;
 
 use super::{json_line, Output};
@@ -45,6 +46,10 @@ enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Authorize all privileged slots for 24 hours, or reuse the current deadline.
+    Unlock,
+    /// Confirm your identity again to restart an active 24-hour authorization.
+    Renew,
     /// Revoke the shared authorization after any in-flight vault operation finishes.
     Lock,
     /// Rotate both master keys and preserve the previous encrypted file for recovery.
@@ -192,6 +197,8 @@ fn perform(
             )
         }
         Action::Status { verify } => return status(verify, env),
+        Action::Unlock => authorize(vault::Authorization::Unlock)?,
+        Action::Renew => authorize(vault::Authorization::Renew)?,
         Action::Lock => {
             vault::lock()?;
             (LOCKED.into(), json!({"version":1,"status":"locked"}))
@@ -364,6 +371,42 @@ fn change_report(status: &str, change: vault::Change) -> (String, Value) {
     )
 }
 
+fn authorize(action: vault::Authorization) -> Result<(String, Value), AppError> {
+    let seconds = vault::authorize(action)?;
+    let status = match action {
+        vault::Authorization::Unlock => "unlocked",
+        vault::Authorization::Renew => "renewed",
+    };
+    let mut text = format!("Access to all privileged vault slots is {status}.\n");
+    let mut report = json!({"version": 1, "status": status});
+    authorization_time(OffsetDateTime::now_utc(), seconds, &mut text, &mut report);
+    Ok((text, report))
+}
+
+// Wall time is a planning estimate. The platform elapsed clock enforces expiry.
+fn authorization_time(now: OffsetDateTime, seconds: u64, text: &mut String, report: &mut Value) {
+    report["authorization_remaining_seconds"] = json!(seconds);
+    if seconds == 0 {
+        report["authorization_expires_at"] = Value::Null;
+        return;
+    }
+    let deadline = now.replace_nanosecond(0).expect("zero nanoseconds")
+        + std::time::Duration::from_secs(seconds);
+    let local = match UtcOffset::local_offset_at(deadline) {
+        Ok(offset) => deadline.to_offset(offset),
+        Err(_) => {
+            text.push_str("Local time is unavailable. The deadline is shown in UTC.\n");
+            report["authorization_time_warning"] = json!("local-offset-unavailable");
+            deadline
+        }
+    };
+    let expires = agentenv::credential::timestamp(local);
+    text.push_str(&format!(
+        "Privileged authorization expires in {seconds} seconds (approximately {expires}).\n"
+    ));
+    report["authorization_expires_at"] = json!(expires);
+}
+
 fn status(
     verify: bool,
     env: &impl Fn(&str) -> Option<String>,
@@ -400,6 +443,7 @@ fn status(
         #[cfg(windows)]
         ordinary_key_persistence,
     } = vault::inventory()?;
+    let observed = OffsetDateTime::now_utc();
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     let mut bound = std::collections::BTreeSet::new();
@@ -448,14 +492,8 @@ fn status(
         "Ordinary items: {}. Privileged items: {privileged}.\n",
         count - privileged
     ));
-    if privileged > 0 {
-        if authorization_remaining_seconds > 0 {
-            text.push_str(&format!(
-                "Privileged authorization expires in {authorization_remaining_seconds} seconds.\n"
-            ));
-        } else {
-            text.push_str(LOCKED);
-        }
+    if privileged > 0 && authorization_remaining_seconds == 0 {
+        text.push_str(LOCKED);
     }
     let ready = missing.is_empty() && mismatched.is_empty();
     report = json!({
@@ -465,8 +503,13 @@ fn status(
         "format_version": 2, "upgrade_required": false, "retained_sources": retained, "missing": missing,
         "privileged_items":privileged, "ordinary_items": count-privileged,
         "privileged_slots":privileged_slots, "domain_mismatches": mismatched,
-        "authorization_remaining_seconds":authorization_remaining_seconds,
     });
+    authorization_time(
+        observed,
+        authorization_remaining_seconds,
+        &mut text,
+        &mut report,
+    );
     #[cfg(windows)]
     {
         report["ordinary_key_persistence"] = json!(ordinary_key_persistence);

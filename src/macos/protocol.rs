@@ -16,10 +16,12 @@ pub const VERSION: u32 = 1;
 /// Revision of the helper's operations within [`VERSION`]. Revision 1 serves
 /// read, store, status, and unlock. Revision 2 adds delete and revision 3
 /// adds create-only migration. Revision 4 adds privileged vault operations.
+/// Revision 5 adds explicit privileged vault unlock and renewal.
 /// An installed helper with a lower revision keeps serving the operations
 /// it has. The client refuses newer operations before sending them. Keep a
 /// literal revision here because release checks read it from the source.
-pub const REVISION: u32 = 4;
+pub const REVISION: u32 = 5;
+pub const VAULT_UNLOCK_REVISION: u32 = 5;
 /// The first revision that supports privileged vault operations.
 pub const VAULT_REVISION: u32 = 4;
 /// The first revision that can store without replacing an existing item.

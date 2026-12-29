@@ -10,6 +10,7 @@ pub use privilege::windows::{windows_preflight, WindowsReadiness};
 #[cfg(windows)]
 pub use privilege::{HelloStatus, VerificationMethod};
 
+pub use privilege::Authorization;
 use privilege::{Admin, Purpose};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -72,13 +73,19 @@ pub enum VaultError {
     LocalStorageUnavailable,
     #[error("the saved privileged authorization is invalid. Run 'agentenv vault lock' to clear it, then confirm the next privileged use")]
     GrantInvalid,
+    #[error(
+        "privileged access is locked. Run 'agentenv vault unlock' to start a new authorization"
+    )]
+    GrantExpired,
+    #[error("this vault has no privileged slots. Check the sudo or SSH credential provider with 'agentenv credential list'")]
+    NoPrivilegedSlots,
     #[error("the authorization clock is unavailable. Check the system clock and retry")]
     Clock,
     #[error(
         "the privileged vault helper refused the operation. Check the installed helper and retry"
     )]
     Denied,
-    #[error("this operation needs macOS credential helper revision 4. Run 'agentenv keychain setup --replace-helper' with the complete build")]
+    #[error("the macOS credential helper is outdated. Vault unlock and renew need revision 5 and other privileged vault operations need revision 4. Run 'agentenv keychain setup --replace-helper' with the complete build")]
     HelperOutdated,
     #[error("the vault has not been initialized. Run 'agentenv vault init' or restore an encrypted backup")]
     Uninitialized,
@@ -505,6 +512,21 @@ pub fn inventory() -> Result<Inventory, AppError> {
         privileged_slots,
         authorization_remaining_seconds,
     })
+}
+
+/// Serialize explicit confirmation with password delivery and revocation.
+/// One authenticated slot establishes the generation for the shared grant.
+pub fn authorize(action: Authorization) -> Result<u64, AppError> {
+    let vault = Vault::edit()?;
+    let (slot, sealed) = vault
+        .records
+        .iter()
+        .find_map(|(slot, entry)| match &entry.value {
+            Stored::Protected(sealed) => Some((slot, sealed)),
+            Stored::Ordinary(_) => None,
+        })
+        .ok_or(VaultError::NoPrivilegedSlots)?;
+    privilege::authorize(vault.id, slot, sealed, action)
 }
 
 pub fn lock() -> Result<(), AppError> {
