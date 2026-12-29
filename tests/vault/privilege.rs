@@ -227,6 +227,8 @@ async fn explicit_unlock_and_renewal_prepare_later_consumers_without_sliding() {
 fn explicit_unlock_requires_a_privileged_slot() {
     let f = Fixture::new(CONFIG);
     f.run(&["vault", "init"]);
+    // Windows confirms identity during initialization. Count only unlock prompts.
+    f.prompts();
     assert_eq!(
         f.report(&["vault", "unlock"], 4)["reason"],
         "no-privileged-slots"
